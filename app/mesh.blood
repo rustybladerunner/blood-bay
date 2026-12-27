@@ -1,0 +1,370 @@
+/// Unified 3D mesh, PBR material, keyframe animation, and procedural bevel geometry primitives.
+namespace blood_bay
+
+/// Tightly packed 48-byte GPU vertex with smooth normal and per-triangle barycentric coordinates
+/// for artifact-free anti-aliased wireframe rendering on every GPU backend.
+@derive(Copy)
+pub struct Vertex {
+    pub px: f32
+    pub py: f32
+    pub pz: f32
+    pub pad0: f32 = 1.0
+    pub nx: f32
+    pub ny: f32
+    pub nz: f32
+    pub pad1: f32 = 0.0
+    pub bx: f32
+    pub by: f32
+    pub bz: f32
+    pub mat_id: f32 = 0.0
+}
+
+impl bgpu.Plain for Vertex {
+    fn push_to(v: Vertex, mut out: Vec<u8>) {
+        for x in [v.px, v.py, v.pz, v.pad0, v.nx, v.ny, v.nz, v.pad1, v.bx, v.by, v.bz, v.mat_id] {
+            x.push_to(mut out)
+        }
+    }
+}
+
+/// Line vertex for 3D bounding boxes, axis tripod, and defect pin reticle (32 bytes).
+@derive(Copy)
+pub struct LineVertex {
+    pub px: f32
+    pub py: f32
+    pub pz: f32
+    pub pad0: f32 = 1.0
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+}
+
+impl bgpu.Plain for LineVertex {
+    fn push_to(v: LineVertex, mut out: Vec<u8>) {
+        for x in [v.px, v.py, v.pz, v.pad0, v.r, v.g, v.b, v.a] { x.push_to(mut out) }
+    }
+}
+
+/// Metallic-roughness PBR material with optional RGB emissive radiance.
+@derive(Copy)
+pub struct PbrMaterial {
+    pub r: f32 = 0.68
+    pub g: f32 = 0.72
+    pub b: f32 = 0.78
+    pub a: f32 = 1.0
+    pub metallic: f32 = 0.85
+    pub roughness: f32 = 0.28
+    pub er: f32 = 0.0
+    pub eg: f32 = 0.0
+    pub eb: f32 = 0.0
+}
+
+pub fn PbrMaterial.titanium() -> PbrMaterial {
+    PbrMaterial { r: 0.74, g: 0.77, b: 0.82, a: 1.0, metallic: 0.90, roughness: 0.24 }
+}
+
+pub fn PbrMaterial.gunmetal() -> PbrMaterial {
+    PbrMaterial { r: 0.20, g: 0.22, b: 0.26, a: 1.0, metallic: 0.82, roughness: 0.34 }
+}
+
+pub fn PbrMaterial.crimson_anodized() -> PbrMaterial {
+    PbrMaterial { r: 0.78, g: 0.11, b: 0.19, a: 1.0, metallic: 0.78, roughness: 0.22 }
+}
+
+pub fn PbrMaterial.basalt() -> PbrMaterial {
+    PbrMaterial { r: 0.16, g: 0.17, b: 0.20, a: 1.0, metallic: 0.12, roughness: 0.58 }
+}
+
+pub fn PbrMaterial.brushed_steel() -> PbrMaterial {
+    PbrMaterial { r: 0.56, g: 0.60, b: 0.66, a: 1.0, metallic: 0.88, roughness: 0.30 }
+}
+
+/// A single triangle-list submesh bound to a scene node and PBR material.
+pub struct SubMesh {
+    pub name: str
+    pub node_index: u64 = 0
+    pub material: PbrMaterial = PbrMaterial.titanium()
+    pub base_translation: Vec3 = Vec3.zero()
+    pub base_rotation: Quat = Quat.identity()
+    pub base_scale: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub vertices: Vec<Vertex> = []
+    pub local_bounds: Aabb = Aabb.empty()
+}
+
+/// Target transform component of a glTF animation channel.
+@derive(Copy, Eq, Show)
+pub enum AnimPath { Translation, Rotation, Scale }
+
+/// Keyframe channel for a single scene node property.
+pub struct AnimChannel {
+    pub node_index: u64
+    pub path: AnimPath
+    pub times: Vec<f32> = []
+    pub values: Vec<[f32; 4]> = []
+}
+
+/// Keyframe animation clip (from `.glb` or procedural turntable clip).
+pub struct AnimClip {
+    pub name: str
+    pub duration: f32 = 0.0
+    pub channels: Vec<AnimChannel> = []
+}
+
+/// Source format of a loaded asset.
+@derive(Copy, Eq, Show)
+pub enum AssetFormat { Glb, Obj, Sim }
+
+/// Loaded 3D asset with submeshes, materials, bounds, animation clips, and content digest.
+pub struct AssetScene {
+    pub name: str
+    pub path: str
+    pub format: AssetFormat
+    pub sha256: str
+    pub submeshes: Vec<SubMesh> = []
+    pub clips: Vec<AnimClip> = []
+    pub bounds: Aabb = Aabb.empty()
+    pub vertex_count: u64 = 0
+    pub triangle_count: u64 = 0
+}
+
+/// Compute local bounds of a vertex list.
+pub fn compute_vertex_bounds(verts: [Vertex]) -> Aabb {
+    let b = Aabb.empty()
+    for v in verts { b.include(vec3(v.px, v.py, v.pz)) }
+    b
+}
+
+/// Evaluate world matrix for a submesh at animation timestamp `time_s`.
+pub fn AssetScene.eval_submesh_transform(scene: AssetScene, sub: SubMesh, time_s: f32) -> Mat4 {
+    let t = sub.base_translation
+    let r = sub.base_rotation
+    let s = sub.base_scale
+    if scene.clips.len() > 0 && scene.clips[0].duration > 0.0001 {
+        let clip = scene.clips[0]
+        let wrapped = std.f32.rem_euclid(time_s, clip.duration)
+        for ch in clip.channels {
+            if ch.node_index != sub.node_index || ch.times.len() == 0 { continue }
+            let sampled = sample_channel(ch, wrapped)
+            match ch.path {
+                .Translation => t = vec3(sampled[0], sampled[1], sampled[2])
+                .Rotation => r = Quat { x: sampled[0], y: sampled[1], z: sampled[2], w: sampled[3] }.normalize()
+                .Scale => s = vec3(sampled[0], sampled[1], sampled[2])
+            }
+        }
+    }
+    Mat4.from_trs(t, r, s)
+}
+
+priv fn sample_channel(ch: AnimChannel, time_s: f32) -> [f32; 4] {
+    let n = ch.times.len()
+    if n == 0 || ch.values.len() == 0 { return [0.0, 0.0, 0.0, 1.0] }
+    if n == 1 || time_s <= ch.times[0] { return ch.values[0] }
+    if time_s >= ch.times[n - 1] { return ch.values[n - 1] }
+    let i: u64 = 0
+    while i + 1 < n && ch.times[i + 1] < time_s { i += 1 }
+    let t0 = ch.times[i]
+    let t1 = ch.times[i + 1]
+    let span = std.f32.max(t1 - t0, 0.00001)
+    let alpha = std.f32.clamp((time_s - t0) / span, 0.0, 1.0)
+    let v0 = ch.values[i]
+    let v1 = ch.values[i + 1]
+    if ch.path == .Rotation {
+        let qa = Quat { x: v0[0], y: v0[1], z: v0[2], w: v0[3] }
+        let qb = Quat { x: v1[0], y: v1[1], z: v1[2], w: v1[3] }
+        let q = Quat.slerp(qa, qb, alpha)
+        return [q.x, q.y, q.z, q.w]
+    }
+    [
+        v0[0] + (v1[0] - v0[0]) * alpha,
+        v0[1] + (v1[1] - v0[1]) * alpha,
+        v0[2] + (v1[2] - v0[2]) * alpha,
+        v0[3] + (v1[3] - v0[3]) * alpha,
+    ]
+}
+
+/// Raycast against all submeshes of an asset at timestamp `time_s`.
+pub fn AssetScene.raycast(scene: AssetScene, ray: Ray, time_s: f32) -> Option<RayHit> {
+    let best: Option<RayHit> = .None
+    for sub in scene.submeshes {
+        let world = scene.eval_submesh_transform(sub, time_s)
+        let tri_count = sub.vertices.len() / 3
+        for ti in 0..tri_count {
+            let v0 = sub.vertices[ti * 3]
+            let v1 = sub.vertices[ti * 3 + 1]
+            let v2 = sub.vertices[ti * 3 + 2]
+            let p0 = world.transform_point(vec3(v0.px, v0.py, v0.pz))
+            let p1 = world.transform_point(vec3(v1.px, v1.py, v1.pz))
+            let p2 = world.transform_point(vec3(v2.px, v2.py, v2.pz))
+            if ray_intersect_triangle(ray, p0, p1, p2) is .Some(hit) {
+                if best is .Some(prev) {
+                    if hit.t < prev.t { best = .Some(hit) }
+                } else {
+                    best = .Some(hit)
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Helper to push one triangle with exact barycentric coordinates `(1,0,0), (0,1,0), (0,0,1)`.
+pub fn push_triangle(mut out: Vec<Vertex>, p0: Vec3, n0: Vec3, p1: Vec3, n1: Vec3, p2: Vec3, n2: Vec3) {
+    out.push(Vertex { px: p0.x, py: p0.y, pz: p0.z, nx: n0.x, ny: n0.y, nz: n0.z, bx: 1.0, by: 0.0, bz: 0.0 })
+    out.push(Vertex { px: p1.x, py: p1.y, pz: p1.z, nx: n1.x, ny: n1.y, nz: n1.z, bx: 0.0, by: 1.0, bz: 0.0 })
+    out.push(Vertex { px: p2.x, py: p2.y, pz: p2.z, nx: n2.x, ny: n2.y, nz: n2.z, bx: 0.0, by: 0.0, bz: 1.0 })
+}
+
+priv fn push_chamfer_quad(mut out: Vec<Vertex>, a: Vec3, b0: Vec3, c0: Vec3, d: Vec3, n: Vec3) {
+    let nn = n.normalize()
+    push_triangle(mut out, a, nn, b0, nn, c0, nn)
+    push_triangle(mut out, a, nn, c0, nn, d, nn)
+}
+
+/// Build a precision chamfered (bevelled) unit box (`[-1, 1]^3`) with crisp 45-degree specular chamfers
+/// so every simulated architectural monolith catches studio rim light cleanly (never raw harsh 12-tri cubes).
+pub fn build_chamfered_unit_box(bevel: f32) -> Vec<Vertex> {
+    let b = std.f32.clamp(bevel, 0.02, 0.22)
+    let c = 1.0 - b
+    let out: Vec<Vertex> = []
+    // 6 main flat faces (inset by bevel)
+    let faces: [([Vec3; 4], Vec3); 6] = [
+        ([vec3(-c, -c, 1.0), vec3(c, -c, 1.0), vec3(c, c, 1.0), vec3(-c, c, 1.0)], vec3(0.0, 0.0, 1.0)),
+        ([vec3(c, -c, -1.0), vec3(-c, -c, -1.0), vec3(-c, c, -1.0), vec3(c, c, -1.0)], vec3(0.0, 0.0, -1.0)),
+        ([vec3(1.0, -c, c), vec3(1.0, -c, -c), vec3(1.0, c, -c), vec3(1.0, c, c)], vec3(1.0, 0.0, 0.0)),
+        ([vec3(-1.0, -c, -c), vec3(-1.0, -c, c), vec3(-1.0, c, c), vec3(-1.0, c, -c)], vec3(-1.0, 0.0, 0.0)),
+        ([vec3(-c, 1.0, c), vec3(c, 1.0, c), vec3(c, 1.0, -c), vec3(-c, 1.0, -c)], vec3(0.0, 1.0, 0.0)),
+        ([vec3(-c, -1.0, -c), vec3(c, -1.0, -c), vec3(c, -1.0, c), vec3(-c, -1.0, c)], vec3(0.0, -1.0, 0.0)),
+    ]
+    for (pts, n) in faces {
+        push_triangle(mut out, pts[0], n, pts[1], n, pts[2], n)
+        push_triangle(mut out, pts[0], n, pts[2], n, pts[3], n)
+    }
+
+    // 12 chamfered edge strips
+    // 4 horizontal top edges (y > 0)
+    push_chamfer_quad(mut out, vec3(-c, c, 1.0), vec3(c, c, 1.0), vec3(c, 1.0, c), vec3(-c, 1.0, c), vec3(0.0, 1.0, 1.0))
+    push_chamfer_quad(mut out, vec3(c, c, -1.0), vec3(-c, c, -1.0), vec3(-c, 1.0, -c), vec3(c, 1.0, -c), vec3(0.0, 1.0, -1.0))
+    push_chamfer_quad(mut out, vec3(1.0, c, c), vec3(1.0, c, -c), vec3(c, 1.0, -c), vec3(c, 1.0, c), vec3(1.0, 1.0, 0.0))
+    push_chamfer_quad(mut out, vec3(-1.0, c, -c), vec3(-1.0, c, c), vec3(-c, 1.0, c), vec3(-c, 1.0, -c), vec3(-1.0, 1.0, 0.0))
+    // 4 horizontal bottom edges (y < 0)
+    push_chamfer_quad(mut out, vec3(-c, -1.0, c), vec3(c, -1.0, c), vec3(c, -c, 1.0), vec3(-c, -c, 1.0), vec3(0.0, -1.0, 1.0))
+    push_chamfer_quad(mut out, vec3(c, -1.0, -c), vec3(-c, -1.0, -c), vec3(-c, -c, -1.0), vec3(c, -c, -1.0), vec3(0.0, -1.0, -1.0))
+    push_chamfer_quad(mut out, vec3(c, -1.0, c), vec3(c, -1.0, -c), vec3(1.0, -c, -c), vec3(1.0, -c, c), vec3(1.0, -1.0, 0.0))
+    push_chamfer_quad(mut out, vec3(-c, -1.0, -c), vec3(-c, -1.0, c), vec3(-1.0, -c, c), vec3(-1.0, -c, -c), vec3(-1.0, -1.0, 0.0))
+    // 4 vertical edges
+    push_chamfer_quad(mut out, vec3(c, -c, 1.0), vec3(1.0, -c, c), vec3(1.0, c, c), vec3(c, c, 1.0), vec3(1.0, 0.0, 1.0))
+    push_chamfer_quad(mut out, vec3(1.0, -c, -c), vec3(c, -c, -1.0), vec3(c, c, -1.0), vec3(1.0, c, -c), vec3(1.0, 0.0, -1.0))
+    push_chamfer_quad(mut out, vec3(-c, -c, -1.0), vec3(-1.0, -c, -c), vec3(-1.0, c, -c), vec3(-c, c, -1.0), vec3(-1.0, 0.0, -1.0))
+    push_chamfer_quad(mut out, vec3(-1.0, -c, c), vec3(-c, -c, 1.0), vec3(-c, c, 1.0), vec3(-1.0, c, c), vec3(-1.0, 0.0, 1.0))
+
+    // 8 chamfered corner triangles
+    for sx in [-1.0f32, 1.0] {
+        for sy in [-1.0f32, 1.0] {
+            for sz in [-1.0f32, 1.0] {
+                let px = vec3(sx * 1.0, sy * c, sz * c)
+                let py = vec3(sx * c, sy * 1.0, sz * c)
+                let pz = vec3(sx * c, sy * c, sz * 1.0)
+                let cn = vec3(sx, sy, sz).normalize()
+                let e1 = py.sub(px)
+                let e2 = pz.sub(px)
+                if e1.cross(e2).dot(cn) >= 0.0 {
+                    push_triangle(mut out, px, cn, py, cn, pz, cn)
+                } else {
+                    push_triangle(mut out, px, cn, pz, cn, py, cn)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Build a smooth high-resolution UV sphere of radius `1.0` for studio kinetic impactors and gizmos.
+pub fn build_smooth_sphere(stacks: u64, slices: u64) -> Vec<Vertex> {
+    let out: Vec<Vertex> = []
+    for i in 0..stacks {
+        let phi0 = PI * i.to_f32() / stacks.to_f32()
+        let phi1 = PI * (i + 1).to_f32() / stacks.to_f32()
+        let (sp0, cp0) = phi0.sin_cos()
+        let (sp1, cp1) = phi1.sin_cos()
+        for j in 0..slices {
+            let th0 = TAU * j.to_f32() / slices.to_f32()
+            let th1 = TAU * (j + 1).to_f32() / slices.to_f32()
+            let (st0, ct0) = th0.sin_cos()
+            let (st1, ct1) = th1.sin_cos()
+            let p00 = vec3(sp0 * ct0, cp0, sp0 * st0)
+            let p10 = vec3(sp1 * ct0, cp1, sp1 * st0)
+            let p11 = vec3(sp1 * ct1, cp1, sp1 * st1)
+            let p01 = vec3(sp0 * ct1, cp0, sp0 * st1)
+            if i > 0 { push_triangle(mut out, p00, p00, p01, p01, p11, p11) }
+            if i + 1 < stacks { push_triangle(mut out, p00, p00, p11, p11, p10, p10) }
+        }
+    }
+    out
+}
+
+/// Append the 12 wireframe edges of an AABB to a line vertex buffer.
+pub fn push_aabb_lines(mut out: Vec<LineVertex>, b: Aabb, r: f32, g: f32, bl: f32, a: f32) {
+    if !b.is_valid() { return }
+    let p = [
+        vec3(b.min.x, b.min.y, b.min.z),
+        vec3(b.max.x, b.min.y, b.min.z),
+        vec3(b.max.x, b.max.y, b.min.z),
+        vec3(b.min.x, b.max.y, b.min.z),
+        vec3(b.min.x, b.min.y, b.max.z),
+        vec3(b.max.x, b.min.y, b.max.z),
+        vec3(b.max.x, b.max.y, b.max.z),
+        vec3(b.min.x, b.max.y, b.max.z),
+    ]
+    let edges: [(u64, u64); 12] = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ]
+    for (i0, i1) in edges {
+        push_line(mut out, p[i0], p[i1], r, g, bl, a)
+    }
+}
+
+/// Append a single colored 3D line segment.
+pub fn push_line(mut out: Vec<LineVertex>, p0: Vec3, p1: Vec3, r: f32, g: f32, b: f32, a: f32) {
+    out.push(LineVertex { px: p0.x, py: p0.y, pz: p0.z, r, g, b, a })
+    out.push(LineVertex { px: p1.x, py: p1.y, pz: p1.z, r, g, b, a })
+}
+
+/// Append a 3D world-space precision reticle & surface-normal stem for a pinned review defect.
+pub fn push_pin_gizmo(mut out: Vec<LineVertex>, pos: Vec3, normal: Vec3) {
+    let n = normal.normalize()
+    let up = if std.f32.abs(n.y) < 0.9 { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }
+    let t = up.cross(n).normalize()
+    let b = n.cross(t).normalize()
+    let r_outer = 0.16f32
+    let r_inner = 0.06f32
+    let lift = pos.add(n.scale(0.015))
+    let segs: u64 = 24
+    for i in 0..segs {
+        let a0 = TAU * i.to_f32() / segs.to_f32()
+        let a1 = TAU * (i + 1).to_f32() / segs.to_f32()
+        let (s0, c0) = a0.sin_cos()
+        let (s1, c1) = a1.sin_cos()
+        let q0 = lift.add(t.scale(c0 * r_outer)).add(b.scale(s0 * r_outer))
+        let q1 = lift.add(t.scale(c1 * r_outer)).add(b.scale(s1 * r_outer))
+        push_line(mut out, q0, q1, 0.98, 0.16, 0.30, 1.0)
+        let k0 = lift.add(t.scale(c0 * r_inner)).add(b.scale(s0 * r_inner))
+        let k1 = lift.add(t.scale(c1 * r_inner)).add(b.scale(s1 * r_inner))
+        push_line(mut out, k0, k1, 1.0, 0.92, 0.94, 1.0)
+    }
+    // Crosshair ticks + elevated surface-normal pin needle
+    push_line(mut out, lift.add(t.scale(-0.24)), lift.add(t.scale(-0.09)), 0.98, 0.16, 0.30, 1.0)
+    push_line(mut out, lift.add(t.scale(0.09)), lift.add(t.scale(0.24)), 0.98, 0.16, 0.30, 1.0)
+    push_line(mut out, lift.add(b.scale(-0.24)), lift.add(b.scale(-0.09)), 0.98, 0.16, 0.30, 1.0)
+    push_line(mut out, lift.add(b.scale(0.09)), lift.add(b.scale(0.24)), 0.98, 0.16, 0.30, 1.0)
+    let tip = pos.add(n.scale(0.42))
+    push_line(mut out, pos, tip, 1.0, 0.22, 0.35, 1.0)
+    // Diamond beacon at tip
+    let d = 0.045f32
+    push_line(mut out, tip.add(t.scale(d)), tip.add(b.scale(d)), 1.0, 0.85, 0.88, 1.0)
+    push_line(mut out, tip.add(b.scale(d)), tip.add(t.scale(-d)), 1.0, 0.85, 0.88, 1.0)
+    push_line(mut out, tip.add(t.scale(-d)), tip.add(b.scale(-d)), 1.0, 0.85, 0.88, 1.0)
+    push_line(mut out, tip.add(b.scale(-d)), tip.add(t.scale(d)), 1.0, 0.85, 0.88, 1.0)
+}

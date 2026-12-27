@@ -1,0 +1,259 @@
+/// Live 60 FPS `bbox3d` rigid-body architectural demolition & kinetic impact simulation
+/// with deterministic frame-cache scrubbing and 3D ray picking.
+namespace blood_bay
+
+/// Visual shape archetype for a simulated `bbox3d` rigid body.
+@derive(Copy, Eq)
+pub enum SimShapeKind { ChamferBox, SmoothSphere }
+
+/// Static descriptor of one body in the simulation scene.
+@derive(Copy)
+pub struct SimBodySpec {
+    pub body_id: bbox3d.BodyId
+    pub kind: SimShapeKind
+    pub half_extents: Vec3
+    pub material: PbrMaterial
+}
+
+/// Transform snapshot of one body at a given simulation frame.
+@derive(Copy)
+pub struct SimBodyPose {
+    pub position: Vec3
+    pub rotation: Quat
+}
+
+/// Cached snapshot of all dynamic bodies at one 60 FPS frame for instant bidirectional scrubbing.
+pub struct SimFrame {
+    pub frame_index: u64
+    pub awake_count: u64
+    pub contact_count: u64
+    pub poses: Vec<SimBodyPose> = []
+}
+
+/// Live `bbox3d` physics simulation with cached timeline frames (`0 .. max_frames - 1`).
+pub struct PhysicsSim {
+    pub world: bbox3d.World
+    pub bodies: Vec<SimBodySpec> = []
+    pub frames: Vec<SimFrame> = []
+    pub max_frames: u64 = 300
+    pub dt: f32 = 0.016666668
+    pub bounds: Aabb = Aabb.empty()
+}
+
+priv fn add_slab(
+    mut world: bbox3d.World,
+    mut bodies: Vec<SimBodySpec>,
+    pos: Vec3,
+    hx: f32,
+    hy: f32,
+    hz: f32,
+    density: f32,
+    material: PbrMaterial,
+) fails { bbox3d.WorldError } {
+    let b = world.create_body(bbox3d.BodyDef {
+        body_type: .Dynamic
+        position: bbox3d.Pos.new(pos.x, pos.y, pos.z)
+        linear_damping: 0.04
+        angular_damping: 0.05
+    })?
+    let shape = bbox3d.ShapeDef {
+        density
+        material: bbox3d.SurfaceMaterial { friction: 0.62, restitution: 0.14 }
+    }
+    let _ = world.create_hull(b, shape, bbox3d.Hull.from_box(hx, hy, hz))?
+    bodies.push(SimBodySpec {
+        body_id: b
+        kind: .ChamferBox
+        half_extents: vec3(hx, hy, hz)
+        material
+    })
+}
+
+priv fn capture_frame(world: bbox3d.World, bodies: [SimBodySpec], frame_index: u64) -> SimFrame fails { bbox3d.WorldError } {
+    let poses: Vec<SimBodyPose> = Vec.with_capacity(bodies.len())
+    for spec in bodies {
+        let p = world.body_position(spec.body_id)?
+        let q = world.body_rotation(spec.body_id)?
+        poses.push(SimBodyPose {
+            position: vec3(p.x, p.y, p.z)
+            rotation: Quat { x: q.v.x, y: q.v.y, z: q.v.z, w: q.s }.normalize()
+        })
+    }
+    let counters = world.counters()
+    SimFrame {
+        frame_index
+        awake_count: std.num.max(world.awake_body_count(), 0).to_u64()
+        contact_count: std.num.max(counters.contact_count, 0).to_u64()
+        poses: move poses
+    }
+}
+
+/// Construct the studio kinetic-monolith demolition simulation (52 precision chamfered basalt,
+/// titanium, and crimson-keystone architectural elements struck by a high-momentum tungsten sphere).
+pub fn PhysicsSim.new_monolith_demo(max_frames: u64 = 300) -> PhysicsSim fails { bbox3d.WorldError } {
+    let world = bbox3d.World.new(bbox3d.WorldDef {
+        gravity: bbox3d.Vec3.new(0.0, -9.81, 0.0)
+        enable_sleep: true
+        enable_continuous: true
+    })?
+
+    // Static studio floor plane at y = 0 (box top surface at y = 0).
+    let ground = world.create_body(bbox3d.BodyDef {
+        body_type: .Static
+        position: bbox3d.Pos.new(0.0, -2.0, 0.0)
+    })?
+    let _ = world.create_hull(
+        ground,
+        bbox3d.ShapeDef { material: bbox3d.SurfaceMaterial { friction: 0.72, restitution: 0.12 } },
+        bbox3d.Hull.from_box(40.0, 2.0, 40.0),
+    )?
+
+    let bodies: Vec<SimBodySpec> = []
+    let basalt = PbrMaterial.basalt()
+    let titanium = PbrMaterial.titanium()
+    let steel = PbrMaterial.brushed_steel()
+    let crimson = PbrMaterial.crimson_anodized()
+
+    // Base plinth ring (3 staggered dark basalt slabs)
+    for ix in 0..3 {
+        let x = (ix.to_f32() - 1.0) * 1.18
+        add_slab(mut world, mut bodies, vec3(x, 0.14, 0.0), 0.56, 0.14, 0.56, 2.2, basalt)?
+    }
+
+    // 4 vertical architectural tiers: twin columns + cross lintels + crimson center keystones
+    let tier_y: f32 = 0.28
+    for tier in 0u64..4 {
+        let col_h: f32 = 0.44
+        let col_cy = tier_y + col_h * 0.5
+        let spread: f32 = 1.12 - tier.to_f32() * 0.14
+        let col_mat = if tier % 2 == 0 { steel } else { basalt }
+        // Left, center-back, right precision columns
+        add_slab(mut world, mut bodies, vec3(-spread, col_cy, 0.22), 0.17, col_h * 0.5, 0.17, 1.8, col_mat)?
+        add_slab(mut world, mut bodies, vec3(spread, col_cy, 0.22), 0.17, col_h * 0.5, 0.17, 1.8, col_mat)?
+        add_slab(mut world, mut bodies, vec3(-spread, col_cy, -0.22), 0.17, col_h * 0.5, 0.17, 1.8, col_mat)?
+        add_slab(mut world, mut bodies, vec3(spread, col_cy, -0.22), 0.17, col_h * 0.5, 0.17, 1.8, col_mat)?
+        // Center crimson structural core block on alternating tiers
+        if tier % 2 == 0 {
+            add_slab(mut world, mut bodies, vec3(0.0, col_cy, 0.0), 0.24, col_h * 0.5, 0.24, 2.0, crimson)?
+        } else {
+            add_slab(mut world, mut bodies, vec3(-0.32, col_cy, 0.0), 0.16, col_h * 0.5, 0.18, 1.8, titanium)?
+            add_slab(mut world, mut bodies, vec3(0.32, col_cy, 0.0), 0.16, col_h * 0.5, 0.18, 1.8, titanium)?
+        }
+
+        // Machined titanium cross-lintel slab bridging the tier
+        let lintel_h: f32 = 0.14
+        let lintel_cy = tier_y + col_h + lintel_h * 0.5
+        let lintel_hx = spread + 0.24
+        add_slab(mut world, mut bodies, vec3(0.0, lintel_cy, 0.0), lintel_hx, lintel_h * 0.5, 0.42, 2.1, titanium)?
+        tier_y += col_h + lintel_h
+    }
+
+    // Crown spire monoliths + crimson capstone
+    add_slab(mut world, mut bodies, vec3(-0.38, tier_y + 0.22, 0.0), 0.14, 0.22, 0.20, 1.6, basalt)?
+    add_slab(mut world, mut bodies, vec3(0.38, tier_y + 0.22, 0.0), 0.14, 0.22, 0.20, 1.6, basalt)?
+    add_slab(mut world, mut bodies, vec3(0.0, tier_y + 0.54, 0.0), 0.56, 0.10, 0.28, 1.9, titanium)?
+    add_slab(mut world, mut bodies, vec3(0.0, tier_y + 0.84, 0.0), 0.24, 0.20, 0.24, 2.2, crimson)?
+
+    // Secondary flanking monolith stacks for rich debris silhouette
+    for side in [-1.0f32, 1.0] {
+        for lvl in 0u64..3 {
+            let cy = 0.18 + lvl.to_f32() * 0.36
+            add_slab(mut world, mut bodies, vec3(side * 2.15, cy, -0.35), 0.22, 0.18, 0.22, 1.7, if lvl == 2 { crimson } else { basalt })?
+        }
+    }
+
+    // Heavy tungsten-crimson kinetic impactor sphere launched diagonally into the vault core
+    let impactor = world.create_body(bbox3d.BodyDef {
+        body_type: .Dynamic
+        position: bbox3d.Pos.new(-4.8, 1.85, 1.55)
+        linear_velocity: bbox3d.Vec3.new(11.6, 1.2, -3.5)
+        angular_velocity: bbox3d.Vec3.new(2.0, -3.5, -6.0)
+        is_bullet: true
+    })?
+    let _ = world.create_sphere(
+        impactor,
+        bbox3d.ShapeDef {
+            density: 11.5
+            material: bbox3d.SurfaceMaterial { friction: 0.45, restitution: 0.32 }
+        },
+        bbox3d.Sphere { center: bbox3d.Vec3.ZERO, radius: 0.44 },
+    )?
+    bodies.push(SimBodySpec {
+        body_id: impactor
+        kind: .SmoothSphere
+        half_extents: vec3(0.44, 0.44, 0.44)
+        material: PbrMaterial { r: 0.86, g: 0.14, b: 0.24, a: 1.0, metallic: 0.94, roughness: 0.14 }
+    })
+
+    let f0 = capture_frame(world, bodies.view_of(), 0)?
+    let sim = PhysicsSim {
+        world: move world
+        bodies: move bodies
+        frames: [move f0]
+        max_frames
+        bounds: Aabb { min: vec3(-2.6, 0.0, -1.2), max: vec3(2.6, 3.6, 1.2) }
+    }
+    sim
+}
+
+/// Ensure simulation frames up to `target_frame` are stepped and cached.
+pub fn PhysicsSim.ensure_frame(mut sim: PhysicsSim, target_frame: u64) fails { bbox3d.WorldError } {
+    let clamped = std.num.min(target_frame, sim.max_frames - 1)
+    while sim.frames.len() <= clamped {
+        sim.world.step(sim.dt, 4)?
+        let next_idx = sim.frames.len()
+        let snap = capture_frame(sim.world, sim.bodies.view_of(), next_idx)?
+        sim.frames.push(move snap)
+    }
+}
+
+/// Borrow the cached pose frame closest to `frame_index`.
+pub fn PhysicsSim.frame_view(sim: PhysicsSim, frame_index: u64) -> view SimFrame from { sim } {
+    let idx = if sim.frames.len() == 0 { 0 } else { std.num.min(frame_index, sim.frames.len() - 1) }
+    sim.frames[idx]
+}
+
+/// Build the world transform matrix of body `i` at `frame_index`.
+pub fn PhysicsSim.body_matrix(sim: PhysicsSim, frame_index: u64, body_idx: u64) -> Mat4 {
+    let f = sim.frame_view(frame_index)
+    let pose = f.poses[body_idx]
+    let ext = sim.bodies[body_idx].half_extents
+    Mat4.from_trs(pose.position, pose.rotation, ext)
+}
+
+/// Compute tight dynamic world AABB across all bodies at `frame_index`.
+pub fn PhysicsSim.frame_bounds(sim: PhysicsSim, frame_index: u64) -> Aabb {
+    let f = sim.frame_view(frame_index)
+    let b = Aabb.empty()
+    for i in 0..sim.bodies.len() {
+        if i >= f.poses.len() { break }
+        let p = f.poses[i].position
+        let r = sim.bodies[i].half_extents.length()
+        b.include(vec3(p.x - r, std.f32.max(0.0, p.y - r), p.z - r))
+        b.include(vec3(p.x + r, p.y + r, p.z + r))
+    }
+    b
+}
+
+/// Raycast against the simulated rigid bodies at `frame_index` for 3D defect pinning.
+pub fn PhysicsSim.raycast(sim: PhysicsSim, ray: Ray, frame_index: u64) -> Option<RayHit> {
+    let f = sim.frame_view(frame_index)
+    let best: Option<RayHit> = .None
+    for i in 0..sim.bodies.len() {
+        if i >= f.poses.len() { break }
+        let p = f.poses[i].position
+        let r = sim.bodies[i].half_extents.length()
+        let box_b = Aabb { min: vec3(p.x - r, p.y - r, p.z - r), max: vec3(p.x + r, p.y + r, p.z + r) }
+        if ray_intersect_aabb(ray, box_b) is .Some(t) {
+            let hit_pt = ray.origin.add(ray.dir.scale(t))
+            let n = hit_pt.sub(p).normalize()
+            let hit = RayHit { t, point: hit_pt, normal: n }
+            if best is .Some(prev) {
+                if hit.t < prev.t { best = .Some(hit) }
+            } else {
+                best = .Some(hit)
+            }
+        }
+    }
+    best
+}

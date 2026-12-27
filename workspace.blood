@@ -1,0 +1,15 @@
+/// Blood Bay workspace: native GPU-accelerated 3D model, animation, and simulation review bay.
+Workspace {
+    members: [
+        "app",
+        "vendor/bgpu/pkg/bgpu",
+        "vendor/bgpu/pkg/bgpu-core",
+        "vendor/bgpu/pkg/bgpu-hal",
+        "vendor/bgpu/pkg/bgpu-types",
+        "vendor/bgpu/pkg/bgpu-vk",
+        "vendor/bgpu/pkg/bgpu-d3d12",
+        "vendor/bgpu/pkg/bgpu-gl",
+        "vendor/bgpu/pkg/bgpu-metal",
+        "vendor/bgpu/pkg/bnaga",
+    ]
+}

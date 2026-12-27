@@ -1,0 +1,174 @@
+/// Unit and integration tests for Blood Bay math, OBJ/GLB loaders, bbox3d sim,
+/// hot-reload watcher, feedback JSON contract, and UI reducer.
+namespace blood_bay
+
+test "mat4 inverse and camera ray unprojection hit center triangle" {
+    let cam = OrbitCamera.studio_default()
+    let vp = cam.view_proj(16.0 / 9.0)
+    let inv = vp.inverse()
+    let prod = vp.mul(inv)
+    assert std.f32.abs(prod.cols[0][0] - 1.0) < 0.001
+    assert std.f32.abs(prod.cols[1][1] - 1.0) < 0.001
+    assert std.f32.abs(prod.cols[2][2] - 1.0) < 0.001
+    assert std.f32.abs(prod.cols[3][3] - 1.0) < 0.001
+
+    let ray = cam.ray_from_uv(0.5, 0.5, 16.0 / 9.0)
+    let tgt = cam.target
+    let a = vec3(tgt.x - 1.0, tgt.y - 1.0, tgt.z)
+    let b = vec3(tgt.x + 1.0, tgt.y - 1.0, tgt.z)
+    let c = vec3(tgt.x, tgt.y + 1.0, tgt.z)
+    let hit = ray_intersect_triangle(ray, a, b, c)
+    assert hit is .Some(_)
+}
+
+test "quaternion slerp interpolates smoothly halfway" {
+    let qa = Quat.identity()
+    let (s, c) = (PI * 0.25).sin_cos()
+    let qb = Quat { x: 0.0, y: s, z: 0.0, w: c }
+    let mid = Quat.slerp(qa, qb, 0.5)
+    let (hs, hc) = (PI * 0.125).sin_cos()
+    assert std.f32.abs(mid.y - hs) < 0.001
+    assert std.f32.abs(mid.w - hc) < 0.001
+}
+
+test "obj loader parses quad faces and synthesizes normals" {
+    let sample = """
+    # synthetic quad
+    v -1.0 0.0 0.0
+    v  1.0 0.0 0.0
+    v  1.0 2.0 0.0
+    v -1.0 2.0 0.0
+    f 1 2 3 4
+    """
+    let scene = parse_obj_bytes("quad.obj", "quad.obj", std.bytes.of_str(sample))?
+    assert scene.format == .Obj
+    assert scene.triangle_count == 2
+    assert scene.vertex_count == 6
+    assert scene.sha256.len() == 64
+    assert std.f32.abs(scene.bounds.max.y - 2.0) < 0.001
+}
+
+test "studio demo OBJ and GLB assets load with valid bounds and animation" {
+    provide { std.sys.Host } {
+        let obj = load_obj_file("turbine_rotor.obj", "examples/studio_assets/turbine_rotor.obj")?
+        assert obj.triangle_count > 4000
+        assert obj.bounds.is_valid()
+
+        let glb = load_glb_file("studio_gyro.glb", "examples/studio_assets/studio_gyro.glb")?
+        assert glb.format == .Glb
+        assert glb.submeshes.len() == 3
+        assert glb.triangle_count > 4000
+        assert glb.clips.len() == 1
+        assert glb.clips[0].duration > 4.0
+
+        // Verify glTF animation rotates the gimbal node smoothly over time
+        let m0 = glb.eval_submesh_transform(glb.submeshes[1], 0.0)
+        let m1 = glb.eval_submesh_transform(glb.submeshes[1], 1.25)
+        assert std.f32.abs(m0.cols[0][0] - m1.cols[0][0]) > 0.05
+
+        // Verify hard-surface industrial synth deck GLB loads emissive LEDs + animated encoders/fader
+        let synth = load_glb_file("synth_deck.glb", "examples/studio_assets/synth_deck.glb")?
+        assert synth.triangle_count > 18000
+        assert synth.clips.len() == 1
+        assert synth.clips[0].channels.len() == 5
+        let found_emissive = false
+        for sub in synth.submeshes {
+            if sub.material.er > 0.5 || sub.material.eb > 0.5 { found_emissive = true }
+        }
+        assert found_emissive
+    }
+}
+
+test "bbox3d monolith demolition simulation steps deterministically and scrubs" {
+    let sim = PhysicsSim.new_monolith_demo(120)?
+    assert sim.bodies.len() >= 35
+    sim.ensure_frame(60)?
+    let f0 = sim.frame_view(0)
+    let f60 = sim.frame_view(60)
+    let last_idx = sim.bodies.len() - 1
+    // Kinetic impactor sphere must have traveled forward into the monument
+    assert f60.poses[last_idx].position.x > f0.poses[last_idx].position.x + 2.0
+    // Scrubbing back to frame 0 preserves exact initial pose
+    let f0_again = sim.frame_view(0)
+    assert f0_again.poses[last_idx].position == f0.poses[last_idx].position
+}
+
+test "directory watcher detects hot-reload overwrite and updates digest" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-bay-watch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let asset_p = std.path.join(tmp.path(), "part.obj")
+        let v1 = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
+        std.sys.Fs.write_atomic(asset_p, v1)?
+
+        let w = DirWatcher.open(tmp.path())
+        assert w.assets.len() == 1
+        let first = load_obj_file("part.obj", asset_p)?
+        w.record_hash(asset_p, first.sha256)
+        assert w.poll(asset_p, 1_000_000_000u64) is .None
+
+        // Simulate an AI agent overwriting the asset file with revised geometry
+        let v2 = "v 0 0 0\nv 2 0 0\nv 0 2 0\nv 2 2 0\nf 1 2 3\nf 2 4 3\n"
+        std.sys.Fs.write_atomic(asset_p, v2)?
+        let change = w.poll(asset_p, 2_000_000_000u64)
+        assert change is .Some(_)
+        assert w.reload_count == 1
+    }
+}
+
+test "feedback packet writes valid JSON, snapshot PNG, and agent prompt" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-bay-fb")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cam = OrbitCamera.studio_default()
+        let pin = DefectPin { active: true, world_pos: vec3(0.42, 1.35, -0.18), surface_normal: vec3(0.0, 0.8, 0.6), screen_u: 0.51, screen_v: 0.43 }
+        let pkt = make_feedback_packet(
+            1, "examples/studio_assets/studio_gyro.glb", .Glb,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            2, 48, 0.8, false, .Pbr, cam, pin, .Normals,
+            "Tighten chamfer normal continuity on inner ring",
+            ".blood-bay/snapshots/review-001.png",
+        )
+        assert pkt.agent_prompt.contains("[Blood Bay Review · Normals]")
+        assert pkt.agent_prompt.contains("sha256:0123456789ab")
+        assert pkt.agent_prompt.contains(".blood-bay/snapshots/review-001.png")
+
+        let px = Vec.filled<u8>(16 * 16 * 4, 200u8)
+        let (json_path, snap_path) = write_feedback_bundle(tmp.path(), pkt, px.view_of(), 16, 16)?
+        let json_txt = std.sys.Fs.read_text(json_path)?
+        assert json_txt.contains("blood-bay/feedback/v1")
+        assert json_txt.contains("Tighten chamfer normal continuity")
+        let png_raw = std.sys.Fs.read(snap_path)?
+        assert png_raw.len() > 24 && png_raw[0] == 137u8 && png_raw[1] == 80u8
+    }
+}
+
+test "cli parser and ui reducer update state cleanly" {
+    let opts = parse_cli(["--dir", "assets", "--scene", "sim", "--mode", "normals", "--lighting", "noir", "--hdri-bg", "--frame", "42", "--pin", "--no-pip"])
+    assert opts.dir == "assets"
+    assert opts.initial_scene == "sim"
+    assert opts.initial_mode == .Normals
+    assert opts.initial_lighting == .NoirRim
+    assert opts.hdri_bg
+    assert opts.initial_frame == 42
+    assert opts.auto_pin
+    assert !opts.show_pip
+
+    let .Some(s1) = ui.ExternalSlot.new(1u32) else { assert false; return }
+    let .Some(s2) = ui.ExternalSlot.new(2u32) else { assert false; return }
+    let theme = hero.theme.Theme.skin(.Dark, .BloodRed)
+    let st = UiState { palette: StudioPalette.dark_blood(theme), main_slot: s1, pip_slot: s2 }
+    let cmds = ui.Cmds.new<Msg>()
+    update_blood_bay(mut st, .SetMode(.Wireframe), mut cmds)
+    assert st.mode == .Wireframe
+    update_blood_bay(mut st, .SetLighting(.NoirRim), mut cmds)
+    assert st.lighting == .NoirRim
+    update_blood_bay(mut st, .SetExposure(1.6), mut cmds)
+    assert std.f32.abs(st.exposure - 1.6) < 0.001
+    update_blood_bay(mut st, .ToggleHdriBg, mut cmds)
+    assert st.hdri_bg
+    update_blood_bay(mut st, .ScrubFrame(77), mut cmds)
+    assert st.frame == 77 && !st.playing
+    update_blood_bay(mut st, .SendToAgent, mut cmds)
+    assert st.pending_send
+}

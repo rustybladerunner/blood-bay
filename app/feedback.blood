@@ -1,0 +1,238 @@
+/// Structured AI-agent visual feedback packet writer (`.blood-bay/feedback.json`),
+/// snapshot PNG exporter, and clipboard-ready agent prompt generator.
+namespace blood_bay
+
+/// Viewport shading mode.
+@derive(Copy, Eq, Show)
+pub enum RenderMode { Pbr, Wireframe, Normals, Bounds }
+
+pub fn RenderMode.label(m: RenderMode) -> str {
+    match m {
+        .Pbr => "PBR"
+        .Wireframe => "Wireframe"
+        .Normals => "Normals"
+        .Bounds => "Bounds"
+    }
+}
+
+pub fn RenderMode.slug(m: RenderMode) -> str {
+    match m {
+        .Pbr => "pbr"
+        .Wireframe => "wireframe"
+        .Normals => "normals"
+        .Bounds => "bounds"
+    }
+}
+
+pub fn RenderMode.shader_id(m: RenderMode) -> u32 {
+    match m {
+        .Pbr => 0u32
+        .Wireframe => 1u32
+        .Normals => 2u32
+        .Bounds => 3u32
+    }
+}
+
+/// Structured defect category chip for agent triage.
+@derive(Copy, Eq, Show)
+pub enum DefectCategory { Silhouette, Normals, Material, Physics, Scale }
+
+pub fn DefectCategory.label(c: DefectCategory) -> str {
+    match c {
+        .Silhouette => "Silhouette"
+        .Normals => "Normals"
+        .Material => "Material"
+        .Physics => "Physics"
+        .Scale => "Scale"
+    }
+}
+
+/// Pinned 3D world-space defect anchor.
+@derive(Copy)
+pub struct DefectPin {
+    pub active: bool = false
+    pub world_pos: Vec3 = Vec3.zero()
+    pub surface_normal: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub screen_u: f32 = 0.5
+    pub screen_v: f32 = 0.5
+}
+
+/// JSON-serializable 3D coordinate vector.
+@derive(Copy, std.Json)
+pub struct JsonVec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+/// JSON-serializable camera pose included in every agent feedback packet.
+@derive(Copy, std.Json)
+pub struct CameraPosePacket {
+    pub eye: JsonVec3
+    pub target: JsonVec3
+    pub azimuth_deg: f32
+    pub elevation_deg: f32
+    pub distance: f32
+    pub fov_deg: f32
+}
+
+/// JSON-serializable pinned 3D defect point.
+@derive(Copy, std.Json)
+pub struct PinPacket {
+    pub world_pos: JsonVec3
+    pub surface_normal: JsonVec3
+    pub screen_u: f32
+    pub screen_v: f32
+}
+
+/// Structured review packet written to `.blood-bay/feedback.json` for Claude Code / Cursor / Codex / Antigravity.
+@derive(std.Json)
+pub struct FeedbackPacket {
+    pub schema_version: str = "blood-bay/feedback/v1"
+    pub review_id: u64
+    pub asset: str
+    pub format: str
+    pub sha256: str
+    pub reload_rev: u64
+    pub frame: u64
+    pub time_s: f32
+    pub sim_active: bool
+    pub mode: str
+    pub category: str
+    pub note: str
+    pub camera_pose: CameraPosePacket
+    pub pin: Option<PinPacket>
+    pub snapshot_png: str
+    pub agent_prompt: str
+}
+
+priv fn fmt_f32(v: f32, decimals: u8) -> str {
+    let s = ""
+    s.push_f32_ties_even(v, decimals)
+    s
+}
+
+priv fn round3(v: f32) -> f32 {
+    std.f32.round(v * 1000.0) / 1000.0
+}
+
+priv fn json_vec3(v: Vec3) -> JsonVec3 {
+    JsonVec3 { x: round3(v.x), y: round3(v.y), z: round3(v.z) }
+}
+
+/// Build an agent-ready Markdown prompt referencing the exact asset, hash, 3D point, camera pose, and snapshot.
+pub fn build_agent_prompt(
+    asset: str,
+    sha256: str,
+    mode: RenderMode,
+    frame: u64,
+    cam: OrbitCamera,
+    pin: DefectPin,
+    category: DefectCategory,
+    note: str,
+    snapshot_rel: str,
+) -> str {
+    let eye = cam.eye()
+    let short_hash: view str = if sha256.len() > 12 { sha256[0..12] } else { sha256[0..sha256.len()] }
+    let clean_note = if note.trim().is_empty() { "Inspect pinned defect area and refine geometry/shading." } else { note.trim() }
+    let pin_line = if pin.active {
+        "Pin 3D: (${fmt_f32(pin.world_pos.x, 3)}, ${fmt_f32(pin.world_pos.y, 3)}, ${fmt_f32(pin.world_pos.z, 3)}) normal (${fmt_f32(pin.surface_normal.x, 2)}, ${fmt_f32(pin.surface_normal.y, 2)}, ${fmt_f32(pin.surface_normal.z, 2)})"
+    } else {
+        "Pin 3D: camera target (${fmt_f32(cam.target.x, 3)}, ${fmt_f32(cam.target.y, 3)}, ${fmt_f32(cam.target.z, 3)})"
+    }
+    let out = "[Blood Bay Review · ${category.label()}]\n"
+    out.push("Asset: $asset (sha256:${short_hash})\n")
+    out.push("View: mode=${mode.slug()} frame=$frame eye=(${fmt_f32(eye.x, 2)}, ${fmt_f32(eye.y, 2)}, ${fmt_f32(eye.z, 2)}) dist=${fmt_f32(cam.distance, 2)}\n")
+    out.push("$pin_line\n")
+    out.push("Snapshot: $snapshot_rel\n")
+    out.push("Feedback: $clean_note\n")
+    out.push("Action: Update $asset in place; Blood Bay will hot-reload on save.")
+    out
+}
+
+/// Assemble a `FeedbackPacket` ready for JSON serialization.
+pub fn make_feedback_packet(
+    review_id: u64,
+    asset: str,
+    format: AssetFormat,
+    sha256: str,
+    reload_rev: u64,
+    frame: u64,
+    time_s: f32,
+    sim_active: bool,
+    mode: RenderMode,
+    cam: OrbitCamera,
+    pin: DefectPin,
+    category: DefectCategory,
+    note: str,
+    snapshot_rel: str,
+) -> FeedbackPacket {
+    let prompt = build_agent_prompt(asset, sha256, mode, frame, cam, pin, category, note, snapshot_rel)
+    let fmt_name = match format { .Glb => "glb", .Obj => "obj", .Sim => "bbox3d" }
+    let cam_pkt = CameraPosePacket {
+        eye: json_vec3(cam.eye())
+        target: json_vec3(cam.target)
+        azimuth_deg: round3(cam.azimuth * RAD_TO_DEG)
+        elevation_deg: round3(cam.elevation * RAD_TO_DEG)
+        distance: round3(cam.distance)
+        fov_deg: round3(cam.fov_deg)
+    }
+    let pin_pkt: Option<PinPacket> = if pin.active {
+        .Some(PinPacket {
+            world_pos: json_vec3(pin.world_pos)
+            surface_normal: json_vec3(pin.surface_normal)
+            screen_u: round3(pin.screen_u)
+            screen_v: round3(pin.screen_v)
+        })
+    } else {
+        .None
+    }
+    let clean_note = if note.trim().is_empty() { "Inspect pinned defect area and refine geometry/shading." } else { note.trim() }
+    FeedbackPacket {
+        review_id
+        asset: asset.clone()
+        format: fmt_name
+        sha256: sha256.clone()
+        reload_rev
+        frame
+        time_s: round3(time_s)
+        sim_active
+        mode: mode.slug()
+        category: category.label()
+        note: clean_note
+        camera_pose: cam_pkt
+        pin: pin_pkt
+        snapshot_png: snapshot_rel.clone()
+        agent_prompt: prompt
+    }
+}
+
+/// Encode RGBA8 pixels to PNG and write both snapshot PNG and `.blood-bay/feedback.json` atomically.
+pub fn write_feedback_bundle(
+    base_dir: str,
+    packet: FeedbackPacket,
+    rgba_pixels: [u8],
+    width: u32,
+    height: u32,
+) -> (str, str) needs { std.sys.Fs } fails { AssetError, std.sys.IoError } {
+    let bay_dir = std.path.join(base_dir, ".blood-bay")
+    let snap_dir = std.path.join(bay_dir, "snapshots")
+    std.sys.Fs.make_dir_all(snap_dir)?
+
+    // Write lossless PNG snapshot of the current rendered viewport.
+    let snap_abs = std.path.join(base_dir, packet.snapshot_png)
+    if width > 0 && height > 0 && rgba_pixels.len() == width.to_u64() * height.to_u64() * 4 {
+        let copy_px: Vec<u8> = Vec.with_capacity(rgba_pixels.len())
+        for b in rgba_pixels { copy_px.push(b) }
+        let img = image.Image { w: width, h: height, pixels: move copy_px }
+        let png = image.png_encode(img) catch { _ => fail AssetError { message: "failed to encode review snapshot PNG" } }
+        std.sys.Fs.write_atomic(snap_abs, png.view_of())?
+    }
+
+    // Write pretty-formatted structured JSON feedback packet atomically.
+    let raw_json = std.json.encode(packet)
+    let pretty = std.json.format_pretty(raw_json) catch { std.json.Bad { .. } => raw_json }
+    let json_path = std.path.join(bay_dir, "feedback.json")
+    std.sys.Fs.write_atomic(json_path, pretty)?
+    (json_path, snap_abs)
+}

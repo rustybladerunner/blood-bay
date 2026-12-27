@@ -1,0 +1,935 @@
+/// Hardware-accelerated `bgpu` 3D Studio Renderer (Direct3D 12 / Vulkan / Metal).
+/// Supports 4x MSAA offscreen rendering, 2048x2048 PCF soft shadows, 5 real-time HDRI studio
+/// lighting rigs, live Exposure & Studio/HDRI backdrop switching, Cook-Torrance GGX PBR + RGB
+/// emissive glow, anti-aliased metric floor grid, barycentric Wireframe, Normals, Bounds & 3D Pin.
+namespace blood_bay
+
+priv const MAX_DRAW_OBJECTS: u64 = 96
+priv const GLOBALS_BYTES: u64 = 272
+priv const OBJECT_BYTES: u64 = 112
+priv const SHADOW_MAP_SIZE: u32 = 2048
+priv const MAX_LINE_VERTS: u64 = 4096
+
+/// Curated studio HDRI lighting rigs selectable live in the Lighting Library drawer.
+@derive(Copy, Eq, Show)
+pub enum StudioLighting {
+    SoftOctabox
+    PhotographyStudio
+    ContrastingLights
+    BroadFill
+    NoirRim
+}
+
+pub fn StudioLighting.label(l: StudioLighting) -> str {
+    match l {
+        .SoftOctabox => "Soft Octabox Studio"
+        .PhotographyStudio => "Photography Studio"
+        .ContrastingLights => "Contrasting Studio Lights"
+        .BroadFill => "Broad Studio Fill"
+        .NoirRim => "Noir Rim"
+    }
+}
+
+pub fn StudioLighting.subtitle(l: StudioLighting) -> str {
+    match l {
+        .SoftOctabox => "Warm overhead softbox wrap"
+        .PhotographyStudio => "Dual strip-box hard-surface"
+        .ContrastingLights => "High-key + cool steel fill"
+        .BroadFill => "Even look-dev inspection"
+        .NoirRim => "Silver & crimson silhouette"
+    }
+}
+
+pub fn StudioLighting.shader_id(l: StudioLighting) -> f32 {
+    match l {
+        .SoftOctabox => 0.0
+        .PhotographyStudio => 1.0
+        .ContrastingLights => 2.0
+        .BroadFill => 3.0
+        .NoirRim => 4.0
+    }
+}
+
+/// One uploaded GPU mesh buffer pair.
+@derive(Copy)
+pub struct GpuMeshHandle {
+    pub vertex_buf: bgpu.Buffer
+    pub vertex_count: u64
+}
+
+/// One draw call in a studio frame.
+@derive(Copy)
+pub struct DrawInstance {
+    pub mesh_idx: u64
+    pub model: Mat4
+    pub material: PbrMaterial
+}
+
+priv struct OffscreenTarget {
+    width: u32
+    height: u32
+    msaa_color_tex: bgpu.Texture
+    msaa_color_view: bgpu.TextureView
+    msaa_depth_tex: bgpu.Texture
+    msaa_depth_view: bgpu.TextureView
+    resolve_tex: bgpu.Texture
+    resolve_view: bgpu.TextureView
+    readback_buf: bgpu.Buffer
+}
+
+/// Linear GPU renderer owning the `bgpu` instance, adapter, device, pipelines, and targets.
+pub linear struct StudioRenderer {
+    priv instance: bgpu.Instance
+    priv adapter: bgpu.Adapter
+    priv device: bgpu.Device
+    pub backend_label: str
+    pub adapter_label: str
+    priv object_stride: u64
+    priv globals_buf: bgpu.Buffer
+    priv objects_buf: bgpu.Buffer
+    priv line_buf: bgpu.Buffer
+    priv floor_buf: bgpu.Buffer
+    priv shadow_tex: bgpu.Texture
+    priv shadow_view: bgpu.TextureView
+    priv globals_group: bgpu.BindGroup
+    priv shadow_globals_group: bgpu.BindGroup
+    priv objects_group: bgpu.BindGroup
+    priv shadow_pipeline: bgpu.RenderPipeline
+    priv backdrop_pipeline: bgpu.RenderPipeline
+    priv floor_pipeline: bgpu.RenderPipeline
+    priv mesh_pipeline: bgpu.RenderPipeline
+    priv line_pipeline: bgpu.RenderPipeline
+    priv main_target: OffscreenTarget
+    priv pip_target: OffscreenTarget
+    priv meshes: Vec<GpuMeshHandle>
+    pub chamfer_box_mesh: u64
+    pub sphere_mesh: u64
+    pub asset_mesh_base: u64
+}
+
+priv fn push_f32_4(mut out: Vec<u8>, a: f32, b: f32, c: f32, d: f32) {
+    a.push_to(mut out)
+    b.push_to(mut out)
+    c.push_to(mut out)
+    d.push_to(mut out)
+}
+
+priv fn create_target(d: bgpu.Device, width: u32, height: u32, label: str) -> OffscreenTarget needs { bgpu.Gpu, std.Log } {
+    let size = bgpu_types.Extent3d { width, height, depth_or_array_layers: 1 }
+    let msaa_color_tex = d.create_texture(
+        label: "${label}_msaa",
+        size: size,
+        sample_count: 4,
+        format: .Rgba8Unorm,
+        usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT,
+    )
+    let msaa_color_view = d.create_view(msaa_color_tex)
+    let msaa_depth_tex = d.create_texture(
+        label: "${label}_depth",
+        size: size,
+        sample_count: 4,
+        format: .Depth32Float,
+        usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT,
+    )
+    let msaa_depth_view = d.create_view(msaa_depth_tex)
+    let resolve_tex = d.create_texture(
+        label: "${label}_resolve",
+        size: size,
+        sample_count: 1,
+        format: .Rgba8Unorm,
+        usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC,
+    )
+    let resolve_view = d.create_view(resolve_tex)
+    let row_bytes = width.to_u64() * 4
+    let readback_buf = d.create_buffer(
+        label: "${label}_readback",
+        size: row_bytes * height.to_u64(),
+        usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ,
+    )
+    OffscreenTarget {
+        width, height, msaa_color_tex, msaa_color_view, msaa_depth_tex, msaa_depth_view,
+        resolve_tex, resolve_view, readback_buf,
+    }
+}
+
+priv fn build_floor_quad() -> Vec<Vertex> {
+    let s: f32 = 28.0
+    let n = vec3(0.0, 1.0, 0.0)
+    let out: Vec<Vertex> = []
+    push_triangle(mut out, vec3(-s, 0.0, -s), n, vec3(-s, 0.0, s), n, vec3(s, 0.0, s), n)
+    push_triangle(mut out, vec3(-s, 0.0, -s), n, vec3(s, 0.0, s), n, vec3(s, 0.0, -s), n)
+    out
+}
+
+priv fn backend_name(b: bgpu_types.Backend) -> str {
+    match b {
+        .Vulkan => "Vulkan"
+        .Dx12 => "D3D12"
+        .Metal => "Metal"
+        .Gl => "OpenGL"
+        .BrowserWebGpu => "WebGPU"
+        _ => "GPU"
+    }
+}
+
+/// Initialize the hardware `bgpu` renderer with 4x MSAA studio pipelines.
+pub fn StudioRenderer.open(main_w: u32, main_h: u32, pip_w: u32, pip_h: u32) -> StudioRenderer needs { bgpu.Gpu, std.Log, std.sys.Env } fails { bgpu.Error } {
+    let instance = bgpu.Instance.from_env()
+    let adapter = instance.request_adapter(.{ power_preference: .HighPerformance }) catch {
+        e => {
+            instance.close()
+            fail e
+        }
+    }
+    let info = adapter.get_info()
+    let backend_label = backend_name(info.backend)
+    let adapter_label = info.name.clone()
+    let device = adapter.request_device(required_limits: bgpu_types.Limits.downlevel_defaults().using_resolution(adapter.limits())) catch {
+        e => {
+            adapter.close()
+            instance.close()
+            fail e
+        }
+    }
+
+    let min_align = device.limits().min_uniform_buffer_offset_alignment.to_u64()
+    let object_stride = std.num.max(min_align, 256u64)
+
+    let globals_buf = device.create_buffer(
+        label: "globals",
+        size: GLOBALS_BYTES,
+        usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST,
+    )
+    let objects_buf = device.create_buffer(
+        label: "objects",
+        size: object_stride * MAX_DRAW_OBJECTS,
+        usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST,
+    )
+    let line_buf = device.create_buffer(
+        label: "overlay_lines",
+        size: MAX_LINE_VERTS * 32,
+        usage: bgpu_types.BufferUsages.VERTEX | bgpu_types.BufferUsages.COPY_DST,
+    )
+    let floor_verts = build_floor_quad()
+    let floor_buf = device.create_buffer_init(
+        label: "studio_floor",
+        contents: bgpu.bytes_of(floor_verts),
+        usage: bgpu_types.BufferUsages.VERTEX,
+    )
+
+    let shadow_tex = device.create_texture(
+        label: "shadow_map",
+        size: .{ width: SHADOW_MAP_SIZE, height: SHADOW_MAP_SIZE, depth_or_array_layers: 1 },
+        format: .Depth32Float,
+        usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING,
+    )
+    let shadow_view = device.create_view(shadow_tex)
+    let shadow_sampler = device.create_sampler(
+        label: "shadow_cmp",
+        mag_filter: .Linear,
+        min_filter: .Linear,
+        compare: .Some(.LessEqual),
+    )
+
+    let vs_fs = bgpu_types.ShaderStages.VERTEX | bgpu_types.ShaderStages.FRAGMENT
+    let globals_layout = device.create_bind_group_layout(entries: [
+        .{ binding: 0, visibility: vs_fs, ty: .Buffer { ty: .Uniform, has_dynamic_offset: false, min_binding_size: .Some(GLOBALS_BYTES) } },
+        .{ binding: 1, visibility: bgpu_types.ShaderStages.FRAGMENT, ty: .Texture { sample_type: .Depth, view_dimension: .D2, multisampled: false } },
+        .{ binding: 2, visibility: bgpu_types.ShaderStages.FRAGMENT, ty: .Sampler(.Comparison) },
+    ])
+    let shadow_globals_layout = device.create_bind_group_layout(entries: [
+        .{ binding: 0, visibility: bgpu_types.ShaderStages.VERTEX, ty: .Buffer { ty: .Uniform, has_dynamic_offset: false, min_binding_size: .Some(GLOBALS_BYTES) } },
+    ])
+    let objects_layout = device.create_bind_group_layout(entries: [
+        .{ binding: 0, visibility: vs_fs, ty: .Buffer { ty: .Uniform, has_dynamic_offset: true, min_binding_size: .Some(OBJECT_BYTES) } },
+    ])
+
+    let globals_group = device.create_bind_group(layout: globals_layout, entries: [
+        .{ binding: 0, resource: globals_buf.as_entire_binding() },
+        .{ binding: 1, resource: .TextureView(shadow_view) },
+        .{ binding: 2, resource: .Sampler(shadow_sampler) },
+    ])
+    let shadow_globals_group = device.create_bind_group(layout: shadow_globals_layout, entries: [
+        .{ binding: 0, resource: globals_buf.as_entire_binding() },
+    ])
+    let objects_group = device.create_bind_group(layout: objects_layout, entries: [
+        .{ binding: 0, resource: .Buffer(.{ buffer: objects_buf, size: .Some(OBJECT_BYTES) }) },
+    ])
+
+    let shader = device.create_shader_module(label: "studio_wgsl", source: .Wgsl(STUDIO_WGSL))
+    let mesh_attrs = bgpu.vertex_attributes([(0, .Float32x4), (1, .Float32x4), (2, .Float32x4)])
+    let line_attrs = bgpu.vertex_attributes([(0, .Float32x4), (1, .Float32x4)])
+
+    let shadow_pl_layout = device.create_pipeline_layout(bind_group_layouts: [.Some(shadow_globals_layout), .Some(objects_layout)])
+    let main_pl_layout = device.create_pipeline_layout(bind_group_layouts: [.Some(globals_layout), .Some(objects_layout)])
+    let global_only_layout = device.create_pipeline_layout(bind_group_layouts: [.Some(globals_layout)])
+
+    let shadow_depth = bgpu_types.DepthStencilState {
+        format: .Depth32Float
+        depth_write_enabled: .Some(true)
+        depth_compare: .Some(.LessEqual)
+        bias: bgpu_types.DepthBiasState { constant: 2, slope_scale: 2.0 }
+    }
+    let shadow_pipeline = device.create_render_pipeline(
+        label: "shadow_pass",
+        layout: .Some(shadow_pl_layout),
+        vertex: .{ module: shader, entry_point: "vs_shadow", buffers: [.Some(.{ array_stride: 48, attributes: mesh_attrs.clone() })] },
+        primitive: .{ cull_mode: .None },
+        depth_stencil: .Some(shadow_depth),
+    )
+
+    let alpha_blend = bgpu_types.BlendState {
+        color: .{ operation: .Add, src_factor: .SrcAlpha, dst_factor: .OneMinusSrcAlpha }
+        alpha: bgpu_types.BlendComponent.OVER
+    }
+
+    let backdrop_pipeline = device.create_render_pipeline(
+        label: "backdrop_pass",
+        layout: .Some(global_only_layout),
+        vertex: .{ module: shader, entry_point: "vs_backdrop", buffers: [] },
+        fragment: .Some(.{ module: shader, entry_point: "fs_backdrop", targets: [.Some(.{ format: .Rgba8Unorm })] }),
+        primitive: .{ cull_mode: .None },
+        depth_stencil: .Some(bgpu_types.DepthStencilState { format: .Depth32Float, depth_write_enabled: .Some(false), depth_compare: .Some(.Always) }),
+        multisample: .{ count: 4 },
+    )
+
+    let floor_pipeline = device.create_render_pipeline(
+        label: "floor_pass",
+        layout: .Some(global_only_layout),
+        vertex: .{ module: shader, entry_point: "vs_floor", buffers: [.Some(.{ array_stride: 48, attributes: mesh_attrs.clone() })] },
+        fragment: .Some(.{ module: shader, entry_point: "fs_floor", targets: [.Some(.{ format: .Rgba8Unorm, blend: .Some(alpha_blend) })] }),
+        primitive: .{ cull_mode: .None },
+        depth_stencil: .Some(bgpu_types.DepthStencilState { format: .Depth32Float, depth_write_enabled: .Some(true), depth_compare: .Some(.Less) }),
+        multisample: .{ count: 4 },
+    )
+
+    let mesh_pipeline = device.create_render_pipeline(
+        label: "mesh_pass",
+        layout: .Some(main_pl_layout),
+        vertex: .{ module: shader, entry_point: "vs_mesh", buffers: [.Some(.{ array_stride: 48, attributes: mesh_attrs })] },
+        fragment: .Some(.{ module: shader, entry_point: "fs_mesh", targets: [.Some(.{ format: .Rgba8Unorm })] }),
+        primitive: .{ cull_mode: .None },
+        depth_stencil: .Some(bgpu_types.DepthStencilState { format: .Depth32Float, depth_write_enabled: .Some(true), depth_compare: .Some(.Less) }),
+        multisample: .{ count: 4 },
+    )
+
+    let line_pipeline = device.create_render_pipeline(
+        label: "line_pass",
+        layout: .Some(global_only_layout),
+        vertex: .{ module: shader, entry_point: "vs_line", buffers: [.Some(.{ array_stride: 32, attributes: line_attrs })] },
+        fragment: .Some(.{ module: shader, entry_point: "fs_line", targets: [.Some(.{ format: .Rgba8Unorm, blend: .Some(alpha_blend) })] }),
+        primitive: .{ topology: .LineList, cull_mode: .None },
+        depth_stencil: .Some(bgpu_types.DepthStencilState { format: .Depth32Float, depth_write_enabled: .Some(false), depth_compare: .Some(.LessEqual) }),
+        multisample: .{ count: 4 },
+    )
+
+    let main_target = create_target(device, main_w, main_h, "main")
+    let pip_target = create_target(device, pip_w, pip_h, "pip")
+
+    let box_verts = build_chamfered_unit_box(0.085)
+    let box_buf = device.create_buffer_init(label: "sim_chamfer_box", contents: bgpu.bytes_of(box_verts), usage: bgpu_types.BufferUsages.VERTEX)
+    let sph_verts = build_smooth_sphere(20, 32)
+    let sph_buf = device.create_buffer_init(label: "sim_sphere", contents: bgpu.bytes_of(sph_verts), usage: bgpu_types.BufferUsages.VERTEX)
+    let meshes: Vec<GpuMeshHandle> = [
+        GpuMeshHandle { vertex_buf: box_buf, vertex_count: box_verts.len() },
+        GpuMeshHandle { vertex_buf: sph_buf, vertex_count: sph_verts.len() },
+    ]
+
+    StudioRenderer {
+        instance: move instance
+        adapter: move adapter
+        device: move device
+        backend_label
+        adapter_label
+        object_stride
+        globals_buf
+        objects_buf
+        line_buf
+        floor_buf
+        shadow_tex
+        shadow_view
+        globals_group
+        shadow_globals_group
+        objects_group
+        shadow_pipeline
+        backdrop_pipeline
+        floor_pipeline
+        mesh_pipeline
+        line_pipeline
+        main_target
+        pip_target
+        meshes: move meshes
+        chamfer_box_mesh: 0
+        sphere_mesh: 1
+        asset_mesh_base: 2
+    }
+}
+
+/// Release GPU resources cleanly on shutdown.
+pub fn StudioRenderer.close(move r: StudioRenderer) needs { bgpu.Gpu, std.Log } {
+    let StudioRenderer { instance, adapter, device, .. } = move r
+    device.close()
+    adapter.close()
+    instance.close()
+}
+
+/// Upload an `AssetScene`'s submeshes into GPU vertex buffers, returning the starting mesh index.
+pub fn StudioRenderer.upload_asset(mut r: StudioRenderer, scene: AssetScene) -> u64 needs { bgpu.Gpu, std.Log } {
+    let base = r.meshes.len()
+    for sub in scene.submeshes {
+        let vb = r.device.create_buffer_init(
+            label: sub.name.clone(),
+            contents: bgpu.bytes_of(sub.vertices),
+            usage: bgpu_types.BufferUsages.VERTEX,
+        )
+        r.meshes.push(GpuMeshHandle { vertex_buf: vb, vertex_count: sub.vertices.len() })
+    }
+    base
+}
+
+priv fn key_light_for_rig(rig: StudioLighting) -> Vec3 {
+    match rig {
+        .SoftOctabox => vec3(0.32, 0.88, 0.42).normalize()
+        .PhotographyStudio => vec3(0.62, 0.72, 0.45).normalize()
+        .ContrastingLights => vec3(0.76, 0.54, 0.36).normalize()
+        .BroadFill => vec3(0.24, 0.84, 0.56).normalize()
+        .NoirRim => vec3(-0.48, 0.64, -0.62).normalize()
+    }
+}
+
+/// Target surface for a GPU render pass.
+@derive(Copy, Eq)
+pub enum RenderTargetKind { Main, Pip }
+
+/// Backdrop style for the studio viewport.
+@derive(Copy, Eq)
+pub enum BackdropKind { StudioCyclorama, HdriDome }
+
+/// Parameters describing one studio render frame.
+@derive(Copy)
+pub struct RenderRequest {
+    pub target: RenderTargetKind = .Main
+    pub camera: OrbitCamera
+    pub mode: RenderMode = .Pbr
+    pub lighting: StudioLighting = .SoftOctabox
+    pub exposure: f32 = 1.15
+    pub backdrop: BackdropKind = .StudioCyclorama
+    pub time_s: f32 = 0.0
+    pub scene_bounds: Aabb
+}
+
+/// Render a frame to the target specified in `req` and return tight RGBA8 pixels (`width * height * 4` bytes).
+pub fn StudioRenderer.render_frame(
+    r: StudioRenderer,
+    req: RenderRequest,
+    draws: [DrawInstance],
+    lines: [LineVertex],
+) -> Vec<u8> needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    let tgt = match req.target { .Pip => r.pip_target, .Main => r.main_target }
+    let aspect = tgt.width.to_f32() / std.f32.max(tgt.height.to_f32(), 1.0)
+    let vp = req.camera.view_proj(aspect)
+    let inv_vp = vp.inverse()
+    let eye = req.camera.eye()
+
+    let center = req.scene_bounds.center()
+    let rad = std.f32.clamp(req.scene_bounds.radius() * 1.65, 2.0, 14.0)
+    let key_dir = key_light_for_rig(req.lighting)
+    let rim_dir = vec3(-0.68, 0.56, -0.62).normalize()
+    let light_eye = center.add(key_dir.scale(rad * 2.5))
+    let light_view = mat4_look_at(light_eye, center, vec3(0.0, 1.0, 0.0))
+    let light_proj = mat4_ortho(-rad, rad, -rad, rad, 0.4, rad * 5.4)
+    let light_vp = light_proj.mul(light_view)
+
+    let g_bytes: Vec<u8> = Vec.with_capacity(GLOBALS_BYTES)
+    vp.push_to(mut g_bytes)
+    light_vp.push_to(mut g_bytes)
+    inv_vp.push_to(mut g_bytes)
+    push_f32_4(mut g_bytes, eye.x, eye.y, eye.z, req.mode.shader_id().to_f32())
+    push_f32_4(mut g_bytes, key_dir.x, key_dir.y, key_dir.z, req.time_s)
+    push_f32_4(mut g_bytes, rim_dir.x, rim_dir.y, rim_dir.z, 18.0)
+    push_f32_4(mut g_bytes, center.x, center.y, center.z, rad)
+    let hdri_f: f32 = match req.backdrop { .HdriDome => 1.0, .StudioCyclorama => 0.0 }
+    push_f32_4(mut g_bytes, req.lighting.shader_id(), req.exposure, hdri_f, aspect)
+    r.device.write_buffer(r.globals_buf, 0, g_bytes)
+
+    let draw_count = std.num.min(draws.len(), MAX_DRAW_OBJECTS)
+    for i in 0..draw_count {
+        let inst = draws[i]
+        let o_bytes: Vec<u8> = Vec.with_capacity(OBJECT_BYTES)
+        inst.model.push_to(mut o_bytes)
+        push_f32_4(mut o_bytes, inst.material.r, inst.material.g, inst.material.b, inst.material.a)
+        push_f32_4(mut o_bytes, inst.material.metallic, inst.material.roughness, 0.0, 0.0)
+        push_f32_4(mut o_bytes, inst.material.er, inst.material.eg, inst.material.eb, 0.0)
+        r.device.write_buffer(r.objects_buf, i * r.object_stride, o_bytes)
+    }
+
+    let line_count = std.num.min(lines.len(), MAX_LINE_VERTS)
+    if line_count > 0 {
+        let l_bytes: Vec<u8> = Vec.with_capacity(line_count * 32)
+        for i in 0..line_count { lines[i].push_to(mut l_bytes) }
+        r.device.write_buffer(r.line_buf, 0, l_bytes)
+    }
+
+    let encoder = r.device.create_command_encoder()
+
+    // Pass 1: Key-light shadow depth map.
+    let s_pass = encoder.begin_render_pass(
+        color_attachments: [],
+        depth_stencil_attachment: .Some(.{ view: r.shadow_view, depth_ops: .Some(.{ load: .Clear(1.0), store: .Store }) }),
+    )
+    s_pass.set_pipeline(r.shadow_pipeline)
+    s_pass.set_bind_group(0, r.shadow_globals_group)
+    for i in 0..draw_count {
+        let inst = draws[i]
+        if inst.mesh_idx >= r.meshes.len() { continue }
+        let mesh = r.meshes[inst.mesh_idx]
+        if mesh.vertex_count == 0 { continue }
+        s_pass.set_bind_group(1, r.objects_group, [(i * r.object_stride).to_u32()])
+        s_pass.set_vertex_buffer(0, mesh.vertex_buf)
+        s_pass.draw(0..mesh.vertex_count)
+    }
+    s_pass.end(mut encoder)
+
+    // Pass 2: Main 4x MSAA Studio pass.
+    let color_att = bgpu.RenderPassColorAttachment {
+        view: tgt.msaa_color_view
+        resolve_target: .Some(tgt.resolve_view)
+        ops: .{ load: .Clear(.{ r: 0.04, g: 0.05, b: 0.07, a: 1.0 }), store: .Discard }
+    }
+    let m_pass = encoder.begin_render_pass(
+        color_attachments: [.Some(color_att)],
+        depth_stencil_attachment: .Some(.{ view: tgt.msaa_depth_view, depth_ops: .Some(.{ load: .Clear(1.0), store: .Discard }) }),
+    )
+
+    m_pass.set_pipeline(r.backdrop_pipeline)
+    m_pass.set_bind_group(0, r.globals_group)
+    m_pass.draw(0..3)
+
+    m_pass.set_pipeline(r.floor_pipeline)
+    m_pass.set_bind_group(0, r.globals_group)
+    m_pass.set_vertex_buffer(0, r.floor_buf)
+    m_pass.draw(0..6)
+
+    m_pass.set_pipeline(r.mesh_pipeline)
+    m_pass.set_bind_group(0, r.globals_group)
+    for i in 0..draw_count {
+        let inst = draws[i]
+        if inst.mesh_idx >= r.meshes.len() { continue }
+        let mesh = r.meshes[inst.mesh_idx]
+        if mesh.vertex_count == 0 { continue }
+        m_pass.set_bind_group(1, r.objects_group, [(i * r.object_stride).to_u32()])
+        m_pass.set_vertex_buffer(0, mesh.vertex_buf)
+        m_pass.draw(0..mesh.vertex_count)
+    }
+
+    if line_count > 0 {
+        m_pass.set_pipeline(r.line_pipeline)
+        m_pass.set_bind_group(0, r.globals_group)
+        m_pass.set_vertex_buffer(0, r.line_buf)
+        m_pass.draw(0..line_count)
+    }
+
+    m_pass.end(mut encoder)
+
+    let row_bytes = tgt.width * 4
+    encoder.copy_texture_to_buffer(
+        .{ texture: tgt.resolve_tex },
+        .{ buffer: tgt.readback_buf, layout: .{ bytes_per_row: .Some(row_bytes) } },
+        .{ width: tgt.width, height: tgt.height, depth_or_array_layers: 1 },
+    )
+    let _ = r.device.submit([encoder.finish()])
+    r.device.read_buffer(tgt.readback_buf)?
+}
+
+priv const STUDIO_WGSL: str = "
+struct Globals {
+    view_proj: mat4x4<f32>,
+    light_vp: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    key_dir: vec4<f32>,
+    rim_dir: vec4<f32>,
+    scene_center: vec4<f32>,
+    studio_ctrl: vec4<f32>,
+};
+
+struct ObjectData {
+    model: mat4x4<f32>,
+    base_color: vec4<f32>,
+    pbr_params: vec4<f32>,
+    emissive_rgb: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u_globals: Globals;
+@group(0) @binding(1) var t_shadow: texture_depth_2d;
+@group(0) @binding(2) var s_shadow: sampler_comparison;
+@group(1) @binding(0) var<uniform> u_obj: ObjectData;
+
+const PI_F: f32 = 3.14159265359;
+
+fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let lo = c * 12.92;
+    let hi = 1.055 * pow(max(c, vec3<f32>(0.00001)), vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(hi, lo, c <= vec3<f32>(0.0031308));
+}
+
+fn sample_shadow_pcf(world_pos: vec3<f32>, n_dot_l: f32) -> f32 {
+    let lp = u_globals.light_vp * vec4<f32>(world_pos, 1.0);
+    let ndc = lp.xyz / max(lp.w, 0.0001);
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let in_bounds = uv.x >= 0.002 && uv.x <= 0.998 && uv.y >= 0.002 && uv.y <= 0.998 && ndc.z >= 0.0 && ndc.z <= 1.0;
+    let bias = max(0.0012 * (1.0 - n_dot_l), 0.00042);
+    let ref_z = clamp(ndc.z - bias, 0.0, 1.0);
+    let texel = 1.0 / 2048.0;
+    var acc: f32 = 0.0;
+    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+            let off = vec2<f32>(f32(dx), f32(dy)) * texel * 1.35;
+            acc = acc + textureSampleCompare(t_shadow, s_shadow, clamp(uv + off, vec2<f32>(0.001), vec2<f32>(0.999)), ref_z);
+        }
+    }
+    return select(1.0, acc / 9.0, in_bounds);
+}
+
+// 5 real-time procedural studio HDRI softbox environment domes
+fn studio_env(dir: vec3<f32>, roughness: f32, rig_id: i32) -> vec3<f32> {
+    let d = normalize(dir);
+    let y = d.y;
+    let sharp = mix(46.0, 3.2, roughness * roughness);
+    let soft_w = mix(1.0, 0.28, roughness);
+
+    // Base studio dome floor-to-ceiling wrap
+    var wall_lo = vec3<f32>(0.025, 0.030, 0.042);
+    var wall_hi = vec3<f32>(0.105, 0.122, 0.160);
+    if (rig_id == 3) {
+        wall_lo = vec3<f32>(0.075, 0.084, 0.105);
+        wall_hi = vec3<f32>(0.22, 0.25, 0.30);
+    } else if (rig_id == 4) {
+        wall_lo = vec3<f32>(0.010, 0.012, 0.018);
+        wall_hi = vec3<f32>(0.042, 0.048, 0.068);
+    }
+    let sky = mix(wall_lo, wall_hi, clamp(y * 0.68 + 0.35, 0.0, 1.0));
+    var col = mix(wall_lo * 0.65, sky, smoothstep(-0.18, 0.12, y));
+
+    if (rig_id == 0) {
+        // 0: Soft Octabox Studio — large overhead warm-neutral octabox + subtle cool wrap
+        let octa = max(dot(d, normalize(vec3<f32>(0.24, 0.94, 0.26))), 0.0);
+        col = col + vec3<f32>(1.0, 0.98, 0.95) * pow(octa, mix(14.0, 2.2, roughness)) * 2.35 * soft_w;
+        let fill = max(dot(d, normalize(vec3<f32>(-0.80, 0.42, 0.42))), 0.0);
+        col = col + vec3<f32>(0.68, 0.80, 1.0) * pow(fill, mix(12.0, 2.0, roughness)) * 0.85 * soft_w;
+        let horiz = exp(-abs(y - 0.05) * mix(14.0, 3.5, roughness));
+        col = col + vec3<f32>(0.20, 0.23, 0.28) * horiz * 0.55;
+    } else if (rig_id == 1) {
+        // 1: Photography Studio — twin crisp vertical strip softboxes + clean top bar
+        let strip_r = exp(-abs(d.x - 0.72) * mix(12.0, 3.0, roughness)) * smoothstep(-0.1, 0.65, y);
+        let strip_l = exp(-abs(d.x + 0.72) * mix(12.0, 3.0, roughness)) * smoothstep(-0.1, 0.65, y);
+        let top_bar = pow(max(y, 0.0), mix(18.0, 2.8, roughness));
+        col = col + vec3<f32>(1.0, 0.97, 0.93) * strip_r * 1.45 * soft_w;
+        col = col + vec3<f32>(0.76, 0.88, 1.0) * strip_l * 1.05 * soft_w;
+        col = col + vec3<f32>(0.96, 0.98, 1.0) * top_bar * 1.75 * soft_w;
+    } else if (rig_id == 2) {
+        // 2: Contrasting Studio Lights — punchy warm amber key + deep electric steel fill
+        let key_s = max(dot(d, normalize(vec3<f32>(0.78, 0.52, 0.34))), 0.0);
+        let fill_s = max(dot(d, normalize(vec3<f32>(-0.78, 0.34, -0.52))), 0.0);
+        col = col + vec3<f32>(1.0, 0.86, 0.68) * pow(key_s, sharp) * 3.1 * soft_w;
+        col = col + vec3<f32>(0.34, 0.64, 1.0) * pow(fill_s, mix(20.0, 3.0, roughness)) * 1.65 * soft_w;
+    } else if (rig_id == 3) {
+        // 3: Broad Studio Fill — neutral technical-art cyclorama hemisphere
+        let dome = pow(max(y * 0.5 + 0.5, 0.0), 1.6);
+        let ring = exp(-abs(y - 0.35) * mix(8.0, 2.0, roughness));
+        col = col + vec3<f32>(0.94, 0.96, 1.0) * (dome * 0.55 + ring * 0.85) * soft_w;
+    } else {
+        // 4: Noir Rim — razor silver + Blood-crimson back-rim strips against obsidian
+        let rim_s = max(dot(d, normalize(vec3<f32>(-0.62, 0.54, -0.58))), 0.0);
+        let rim_c = max(dot(d, normalize(vec3<f32>(0.68, 0.32, -0.66))), 0.0);
+        col = col + vec3<f32>(0.92, 0.96, 1.0) * pow(rim_s, sharp) * 3.2 * soft_w;
+        col = col + vec3<f32>(1.0, 0.16, 0.30) * pow(rim_c, mix(28.0, 3.5, roughness)) * 2.35 * soft_w;
+    }
+    return col;
+}
+
+fn d_ggx(n_dot_h: f32, a: f32) -> f32 {
+    let a2 = a * a;
+    let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    return a2 / max(PI_F * denom * denom, 0.0001);
+}
+
+fn g_schlick(n_dot_v: f32, k: f32) -> f32 {
+    return n_dot_v / max(n_dot_v * (1.0 - k) + k, 0.0001);
+}
+
+fn g_smith(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
+    let r = roughness + 1.0;
+    let k = (r * r) / 8.0;
+    return g_schlick(n_dot_v, k) * g_schlick(n_dot_l, k);
+}
+
+fn f_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
+    let m = clamp(1.0 - cos_theta, 0.0, 1.0);
+    let m5 = m * m * m * m * m;
+    return f0 + (vec3<f32>(1.0) - f0) * m5;
+}
+
+fn eval_direct_light(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radiance: vec3<f32>, albedo: vec3<f32>, metallic: f32, roughness: f32, f0: vec3<f32>) -> vec3<f32> {
+    let n_dot_l = max(dot(n, l), 0.0);
+    if (n_dot_l <= 0.0001) {
+        return vec3<f32>(0.0);
+    }
+    let h = normalize(v + l);
+    let n_dot_v = max(dot(n, v), 0.001);
+    let n_dot_h = max(dot(n, h), 0.0);
+    let h_dot_v = max(dot(h, v), 0.0);
+    let a = max(roughness * roughness, 0.025);
+    let ndf = d_ggx(n_dot_h, a);
+    let geom = g_smith(n_dot_v, n_dot_l, roughness);
+    let fres = f_schlick(h_dot_v, f0);
+    let spec = (ndf * geom * fres) / max(4.0 * n_dot_v * n_dot_l, 0.001);
+    let kd = (vec3<f32>(1.0) - fres) * (1.0 - metallic);
+    return (kd * albedo / PI_F + spec) * radiance * n_dot_l;
+}
+
+@vertex
+fn vs_shadow(@location(0) pos: vec4<f32>) -> @builtin(position) vec4<f32> {
+    let wp = u_obj.model * vec4<f32>(pos.xyz, 1.0);
+    return u_globals.light_vp * wp;
+}
+
+struct BackdropOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) ndc: vec2<f32>,
+};
+
+@vertex
+fn vs_backdrop(@builtin(vertex_index) vid: u32) -> BackdropOut {
+    var pts = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0)
+    );
+    let p = pts[vid];
+    var o: BackdropOut;
+    o.pos = vec4<f32>(p, 0.9999, 1.0);
+    o.uv = p * 0.5 + vec2<f32>(0.5);
+    o.ndc = p;
+    return o;
+}
+
+@fragment
+fn fs_backdrop(in: BackdropOut) -> @location(0) vec4<f32> {
+    let rig_id = i32(u_globals.studio_ctrl.x + 0.5);
+    let exposure = u_globals.studio_ctrl.y;
+    let hdri_bg = u_globals.studio_ctrl.z > 0.5;
+    if (hdri_bg) {
+        let p_far = u_globals.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
+        let world_far = p_far.xyz / max(abs(p_far.w), 0.0001);
+        let ray_dir = normalize(world_far - u_globals.camera_pos.xyz);
+        let env = studio_env(ray_dir, 0.24, rig_id) * 0.62 * exposure;
+        return vec4<f32>(linear_to_srgb(aces_tonemap(env)), 1.0);
+    }
+    let centered = in.uv - vec2<f32>(0.5, 0.54);
+    let r2 = dot(centered, centered);
+    let top_glow = exp(-r2 * 2.5);
+    let bottom_grad = smoothstep(0.0, 0.92, in.uv.y);
+    let dark_base = vec3<f32>(0.015, 0.018, 0.025);
+    let mid_studio = vec3<f32>(0.044, 0.052, 0.070);
+    let key_halo = select(vec3<f32>(0.072, 0.082, 0.110), vec3<f32>(0.095, 0.032, 0.052), rig_id == 4);
+    let lin = (mix(dark_base, mid_studio, bottom_grad * 0.72) + key_halo * top_glow * 0.68) * exposure;
+    return vec4<f32>(linear_to_srgb(aces_tonemap(lin)), 1.0);
+}
+
+struct FloorOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+};
+
+@vertex
+fn vs_floor(@location(0) pos: vec4<f32>) -> FloorOut {
+    var o: FloorOut;
+    o.world_pos = pos.xyz;
+    o.pos = u_globals.view_proj * vec4<f32>(pos.xyz, 1.0);
+    return o;
+}
+
+fn grid_factor(coord: vec2<f32>, scale: f32, line_width: f32) -> f32 {
+    let p = coord / scale;
+    let g = abs(fract(p - 0.5) - 0.5) / max(fwidth(p), vec2<f32>(0.0005));
+    let d = min(g.x, g.y);
+    return 1.0 - smoothstep(line_width * 0.5, line_width * 0.5 + 1.0, d);
+}
+
+@fragment
+fn fs_floor(in: FloorOut) -> @location(0) vec4<f32> {
+    let dist = length(in.world_pos.xz);
+    let fade = 1.0 - smoothstep(4.5, 16.5, dist);
+    if (fade <= 0.002) {
+        discard;
+    }
+    let rig_id = i32(u_globals.studio_ctrl.x + 0.5);
+    let exposure = u_globals.studio_ctrl.y;
+    let v = normalize(u_globals.camera_pos.xyz - in.world_pos);
+    let n = vec3<f32>(0.0, 1.0, 0.0);
+    let l = normalize(u_globals.key_dir.xyz);
+    let shadow = sample_shadow_pcf(in.world_pos, max(dot(n, l), 0.1));
+
+    let floor_base = vec3<f32>(0.022, 0.026, 0.034);
+    let refl = studio_env(reflect(-v, n), 0.48, rig_id) * 0.24;
+    let shadow_tint = mix(0.24, 1.0, shadow);
+    var col = (floor_base + refl) * shadow_tint;
+
+    let sub_g = grid_factor(in.world_pos.xz, 0.5, 0.85) * 0.15;
+    let maj_g = grid_factor(in.world_pos.xz, 2.0, 1.20) * 0.32;
+    let grid_ink = vec3<f32>(0.24, 0.29, 0.39);
+    col = mix(col, grid_ink, clamp(sub_g + maj_g, 0.0, 0.62) * fade);
+
+    let fw_xz = max(fwidth(in.world_pos.xz), vec2<f32>(0.001));
+    let x_axis = 1.0 - smoothstep(0.7, 1.8, abs(in.world_pos.z) / fw_xz.y);
+    let z_axis = 1.0 - smoothstep(0.7, 1.8, abs(in.world_pos.x) / fw_xz.x);
+    col = mix(col, vec3<f32>(0.85, 0.14, 0.26), x_axis * 0.58 * fade);
+    col = mix(col, vec3<f32>(0.22, 0.52, 0.92), z_axis * 0.52 * fade);
+
+    return vec4<f32>(linear_to_srgb(aces_tonemap(col * exposure)), fade * 0.94);
+}
+
+struct MeshOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) bary: vec3<f32>,
+};
+
+@vertex
+fn vs_mesh(
+    @location(0) pos: vec4<f32>,
+    @location(1) normal: vec4<f32>,
+    @location(2) bary: vec4<f32>,
+) -> MeshOut {
+    let wp = u_obj.model * vec4<f32>(pos.xyz, 1.0);
+    let m3 = mat3x3<f32>(u_obj.model[0].xyz, u_obj.model[1].xyz, u_obj.model[2].xyz);
+    var o: MeshOut;
+    o.world_pos = wp.xyz;
+    o.world_normal = normalize(m3 * normal.xyz);
+    o.bary = bary.xyz;
+    o.pos = u_globals.view_proj * wp;
+    return o;
+}
+
+@fragment
+fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
+    let n = normalize(in.world_normal);
+    let v = normalize(u_globals.camera_pos.xyz - in.world_pos);
+    let mode = i32(u_globals.camera_pos.w + 0.5);
+    let rig_id = i32(u_globals.studio_ctrl.x + 0.5);
+    let exposure = u_globals.studio_ctrl.y;
+    let l_key = normalize(u_globals.key_dir.xyz);
+    let l_fill = normalize(vec3<f32>(-0.75, 0.42, 0.52));
+    let l_rim = normalize(u_globals.rim_dir.xyz);
+    let n_dot_v = max(dot(n, v), 0.001);
+    let fresnel_rim = pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 3.4);
+
+    if (mode == 2) {
+        let n_vis = n * 0.5 + vec3<f32>(0.5);
+        let rim = vec3<f32>(1.0, 0.96, 0.98) * fresnel_rim * 0.14;
+        return vec4<f32>(clamp(n_vis + rim, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    }
+
+    if (mode == 1) {
+        let shadow = sample_shadow_pcf(in.world_pos, max(dot(n, l_key), 0.0));
+        let key_d = max(dot(n, l_key), 0.0) * (0.35 + 0.65 * shadow);
+        let fill_d = max(dot(n, l_fill), 0.0) * 0.28;
+        let clay = vec3<f32>(0.045, 0.052, 0.068) * (0.44 + 0.95 * key_d + fill_d) + vec3<f32>(0.18, 0.22, 0.30) * fresnel_rim * 0.35;
+        let fw = max(fwidth(in.bary), vec3<f32>(0.0005));
+        let edge_dist = in.bary / fw;
+        let d_min = min(min(edge_dist.x, edge_dist.y), edge_dist.z);
+        let wire = 1.0 - smoothstep(0.45, 1.35, d_min);
+        let wire_col = mix(vec3<f32>(0.64, 0.75, 0.92), vec3<f32>(0.98, 0.22, 0.36), fresnel_rim * 0.85);
+        let combined = mix(clay, wire_col, wire * 0.88);
+        return vec4<f32>(linear_to_srgb(aces_tonemap(combined * exposure)), 1.0);
+    }
+
+    if (mode == 3) {
+        let shadow = sample_shadow_pcf(in.world_pos, max(dot(n, l_key), 0.0));
+        let key_d = max(dot(n, l_key), 0.0) * (0.30 + 0.70 * shadow);
+        let rim_d = max(dot(n, l_rim), 0.0);
+        let clay = vec3<f32>(0.11, 0.13, 0.17) * (0.35 + 1.15 * key_d) + vec3<f32>(0.24, 0.56, 0.86) * (fresnel_rim * 0.48 + rim_d * 0.16);
+        return vec4<f32>(linear_to_srgb(aces_tonemap(clay * exposure)), 1.0);
+    }
+
+    let albedo = u_obj.base_color.rgb;
+    let metallic = clamp(u_obj.pbr_params.x, 0.0, 1.0);
+    let roughness = clamp(u_obj.pbr_params.y, 0.05, 0.96);
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+
+    // Per-preset key/fill/rim studio rig radiance
+    var rad_key = vec3<f32>(3.35, 3.24, 3.10);
+    var rad_fill = vec3<f32>(0.78, 0.90, 1.14);
+    var rad_rim = vec3<f32>(1.85, 1.98, 2.20);
+    var rad_accent = vec3<f32>(0.65, 0.14, 0.26);
+    if (rig_id == 1) {
+        rad_key = vec3<f32>(3.80, 3.72, 3.60);
+        rad_fill = vec3<f32>(1.25, 1.38, 1.55);
+        rad_rim = vec3<f32>(2.15, 2.22, 2.35);
+    } else if (rig_id == 2) {
+        rad_key = vec3<f32>(4.20, 3.45, 2.65);
+        rad_fill = vec3<f32>(0.55, 1.05, 1.85);
+        rad_rim = vec3<f32>(1.65, 1.95, 2.40);
+    } else if (rig_id == 3) {
+        rad_key = vec3<f32>(2.40, 2.42, 2.45);
+        rad_fill = vec3<f32>(1.65, 1.72, 1.82);
+        rad_rim = vec3<f32>(1.35, 1.40, 1.48);
+        rad_accent = vec3<f32>(0.25, 0.28, 0.34);
+    } else if (rig_id == 4) {
+        rad_key = vec3<f32>(1.65, 1.75, 1.95);
+        rad_fill = vec3<f32>(0.28, 0.34, 0.48);
+        rad_rim = vec3<f32>(3.45, 3.55, 3.80);
+        rad_accent = vec3<f32>(2.40, 0.24, 0.42);
+    }
+
+    let shadow = sample_shadow_pcf(in.world_pos, max(dot(n, l_key), 0.0));
+    var lo = vec3<f32>(0.0);
+    lo = lo + eval_direct_light(n, v, l_key, rad_key, albedo, metallic, roughness, f0) * mix(0.18, 1.0, shadow);
+    lo = lo + eval_direct_light(n, v, l_fill, rad_fill, albedo, metallic, roughness, f0);
+    lo = lo + eval_direct_light(n, v, l_rim, rad_rim, albedo, metallic, roughness, f0);
+    let l_crimson = normalize(vec3<f32>(0.62, 0.26, -0.74));
+    lo = lo + eval_direct_light(n, v, l_crimson, rad_accent, albedo, metallic, roughness, f0);
+
+    let r_vec = reflect(-v, n);
+    let env_spec = studio_env(r_vec, roughness, rig_id);
+    let env_diff = studio_env(n, 0.90, rig_id);
+    let fres_env = f_schlick(n_dot_v, f0);
+    let kd_env = (vec3<f32>(1.0) - fres_env) * (1.0 - metallic);
+    let floor_ao = mix(0.56, 1.0, smoothstep(-0.04, 0.32, in.world_pos.y));
+    let spec_weight = mix(0.92, 0.28, roughness);
+    let ambient = (kd_env * albedo * env_diff * 0.78 + fres_env * env_spec * spec_weight) * floor_ao;
+
+    let color_lin = (lo + ambient) * exposure + u_obj.emissive_rgb.rgb;
+    return vec4<f32>(linear_to_srgb(aces_tonemap(color_lin)), 1.0);
+}
+
+struct LineOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) col: vec4<f32>,
+};
+
+@vertex
+fn vs_line(@location(0) pos: vec4<f32>, @location(1) col: vec4<f32>) -> LineOut {
+    var o: LineOut;
+    o.pos = u_globals.view_proj * vec4<f32>(pos.xyz, 1.0);
+    o.col = col;
+    return o;
+}
+
+@fragment
+fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
+    return in.col;
+}
+"

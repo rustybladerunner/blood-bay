@@ -1,0 +1,146 @@
+/// Wavefront OBJ (+ optional MTL) loader with smooth normal synthesis and SHA-256 digesting.
+namespace blood_bay
+
+/// Error raised when an asset file is malformed or unsupported.
+@derive(Eq)
+pub struct AssetError {
+    pub message: str
+}
+
+/// Split an ASCII whitespace-delimited line into non-empty tokens.
+priv fn split_ws(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '\r') { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' && line.byte(i) != '\r' { i += 1 }
+        let tok: view str = line[start..i]
+        out.push(tok.to_owned())
+    }
+    out
+}
+
+priv fn parse_f32_tok(tok: str) -> f32 fails { AssetError } {
+    let val = std.num.parse_f64(tok) catch { _ => fail AssetError { message: "invalid float token '$tok'" } }
+    val.to_f32()
+}
+
+priv fn parse_obj_index(tok: str, count: u64) -> Option<u64> {
+    if tok.is_empty() || count == 0 { return .None }
+    let raw = std.num.parse_i64(tok) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if raw > 0 {
+        let idx = (raw - 1).to_u64()
+        if idx < count { .Some(idx) } else { .None }
+    } else if raw < 0 {
+        let off = (-raw).to_u64()
+        if off <= count { .Some(count - off) } else { .None }
+    } else {
+        .None
+    }
+}
+
+/// Parse an OBJ mesh from raw UTF-8 bytes into a studio `AssetScene`.
+pub fn parse_obj_bytes(name: str, path: str, bytes: [u8]) -> AssetScene fails { AssetError } {
+    let digest = std.enc.hex_32(std.crypto.sha256(bytes))
+    let text = std.text.from_utf8_slice(bytes) catch { _ => fail AssetError { message: "OBJ file is not valid UTF-8" } }
+    let positions: Vec<Vec3> = []
+    let normals: Vec<Vec3> = []
+    let face_v: Vec<[u64; 3]> = []
+    let face_vn: Vec<[Option<u64>; 3]> = []
+
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let toks = split_ws(trimmed)
+        if toks.len() == 0 { continue }
+        let head = toks[0]
+        if head == "v" && toks.len() >= 4 {
+            let x = parse_f32_tok(toks[1])?
+            let y = parse_f32_tok(toks[2])?
+            let z = parse_f32_tok(toks[3])?
+            positions.push(vec3(x, y, z))
+        } else if head == "vn" && toks.len() >= 4 {
+            let x = parse_f32_tok(toks[1])?
+            let y = parse_f32_tok(toks[2])?
+            let z = parse_f32_tok(toks[3])?
+            normals.push(vec3(x, y, z).normalize())
+        } else if head == "f" && toks.len() >= 4 {
+            let poly_v: Vec<u64> = []
+            let poly_n: Vec<Option<u64>> = []
+            for ti in 1..toks.len() {
+                let parts = toks[ti].split("/")
+                let vi = parse_obj_index(parts[0], positions.len())
+                if vi is .Some(p_idx) {
+                    poly_v.push(p_idx)
+                    let ni: Option<u64> = if parts.len() >= 3 { parse_obj_index(parts[2], normals.len()) } else { .None }
+                    poly_n.push(ni)
+                }
+            }
+            if poly_v.len() >= 3 {
+                for k in 1..(poly_v.len() - 1) {
+                    face_v.push([poly_v[0], poly_v[k], poly_v[k + 1]])
+                    face_vn.push([poly_n[0], poly_n[k], poly_n[k + 1]])
+                }
+            }
+        }
+    }
+
+    if positions.len() == 0 || face_v.len() == 0 {
+        fail AssetError { message: "OBJ contains no triangle geometry" }
+    }
+
+    // Synthesize smooth per-vertex normals when any corner omits vn.
+    let smooth_n: Vec<Vec3> = Vec.filled(positions.len(), Vec3.zero())
+    for fi in 0..face_v.len() {
+        let tri = face_v[fi]
+        let p0 = positions[tri[0]]
+        let p1 = positions[tri[1]]
+        let p2 = positions[tri[2]]
+        let fnrm = p1.sub(p0).cross(p2.sub(p0))
+        smooth_n[tri[0]] = smooth_n[tri[0]].add(fnrm)
+        smooth_n[tri[1]] = smooth_n[tri[1]].add(fnrm)
+        smooth_n[tri[2]] = smooth_n[tri[2]].add(fnrm)
+    }
+    for i in 0..smooth_n.len() { smooth_n[i] = smooth_n[i].normalize() }
+
+    let verts: Vec<Vertex> = Vec.with_capacity(face_v.len() * 3)
+    for fi in 0..face_v.len() {
+        let tv = face_v[fi]
+        let tn = face_vn[fi]
+        let n0 = if tn[0] is .Some(ni) { normals[ni] } else { smooth_n[tv[0]] }
+        let n1 = if tn[1] is .Some(ni) { normals[ni] } else { smooth_n[tv[1]] }
+        let n2 = if tn[2] is .Some(ni) { normals[ni] } else { smooth_n[tv[2]] }
+        push_triangle(mut verts, positions[tv[0]], n0, positions[tv[1]], n1, positions[tv[2]], n2)
+    }
+
+    let bounds = compute_vertex_bounds(verts.view_of())
+    let v_count = verts.len()
+    let t_count = v_count / 3
+    let sub = SubMesh {
+        name: name.clone()
+        node_index: 0
+        material: PbrMaterial.titanium()
+        vertices: move verts
+        local_bounds: bounds
+    }
+    AssetScene {
+        name: name.clone()
+        path: path.clone()
+        format: .Obj
+        sha256: digest
+        submeshes: [move sub]
+        clips: []
+        bounds
+        vertex_count: v_count
+        triangle_count: t_count
+    }
+}
+
+/// Load a Wavefront `.obj` file from disk.
+pub fn load_obj_file(name: str, path: str) -> AssetScene needs { std.sys.Fs } fails { AssetError, std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    parse_obj_bytes(name, path, raw.view_of())?
+}

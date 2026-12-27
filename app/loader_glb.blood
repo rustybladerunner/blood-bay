@@ -1,0 +1,411 @@
+/// Binary glTF 2.0 (`.glb`) loader supporting meshes, PBR metallic-roughness materials,
+/// scene node TRS transforms, and keyframe animations (translation, rotation, scale).
+namespace blood_bay
+
+priv const GLB_MAGIC: u32 = 0x46546C67u32
+priv const GLB_CHUNK_JSON: u32 = 0x4E4F534Au32
+priv const GLB_CHUNK_BIN: u32 = 0x004E4942u32
+
+priv fn read_u16_le(data: [u8], at: u64) -> u16 fails { AssetError } {
+    if at + 2 > data.len() { fail AssetError { message: "unexpected EOF reading u16 in GLB" } }
+    data[at].to_u16() | (data[at + 1].to_u16() << 8)
+}
+
+priv fn read_u32_le(data: [u8], at: u64) -> u32 fails { AssetError } {
+    if at + 4 > data.len() { fail AssetError { message: "unexpected EOF reading u32 in GLB" } }
+    data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16) | (data[at + 3].to_u32() << 24)
+}
+
+priv fn read_f32_le(data: [u8], at: u64) -> f32 fails { AssetError } {
+    std.f32.from_bits(read_u32_le(data, at)?)
+}
+
+@derive(Copy)
+priv struct GlbBufferView {
+    byte_offset: u64 = 0
+    byte_length: u64 = 0
+    byte_stride: u64 = 0
+}
+
+@derive(Copy)
+priv struct GlbAccessor {
+    buffer_view: u64 = 0
+    byte_offset: u64 = 0
+    component_type: u64 = 5126
+    count: u64 = 0
+    comps: u64 = 1
+}
+
+priv fn accessor_type_comps(kind: str) -> u64 {
+    match kind {
+        "SCALAR" => 1
+        "VEC2" => 2
+        "VEC3" => 3
+        "VEC4" => 4
+        "MAT4" => 16
+        _ => 1
+    }
+}
+
+priv fn component_byte_size(ct: u64) -> u64 {
+    match ct {
+        5120 | 5121 => 1
+        5122 | 5123 => 2
+        5125 | 5126 => 4
+        _ => 4
+    }
+}
+
+priv fn parse_buffer_views(root: std.json.Value) -> Vec<GlbBufferView> {
+    let out: Vec<GlbBufferView> = []
+    let .Some(bvs) = root.get_view("bufferViews") else { return out }
+    for i in 0..bvs.len() {
+        let .Some(item) = bvs.at_view(i) else { continue }
+        let byte_offset = if item.get_view("byteOffset") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        let byte_length = if item.get_view("byteLength") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        let byte_stride = if item.get_view("byteStride") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        out.push(GlbBufferView { byte_offset, byte_length, byte_stride })
+    }
+    out
+}
+
+priv fn parse_accessors(root: std.json.Value) -> Vec<GlbAccessor> {
+    let out: Vec<GlbAccessor> = []
+    let .Some(accs) = root.get_view("accessors") else { return out }
+    for i in 0..accs.len() {
+        let .Some(item) = accs.at_view(i) else { continue }
+        let buffer_view = if item.get_view("bufferView") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        let byte_offset = if item.get_view("byteOffset") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        let component_type = if item.get_view("componentType") is .Some(v) { v.as_u64() ?? 5126 } else { 5126 }
+        let count = if item.get_view("count") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        let comps = if item.get_view("type") is .Some(v) {
+            if v.as_str_view() is .Some(s) { accessor_type_comps(s.to_owned()) } else { 1 }
+        } else { 1 }
+        out.push(GlbAccessor { buffer_view, byte_offset, component_type, count, comps })
+    }
+    out
+}
+
+priv fn parse_materials(root: std.json.Value) -> Vec<PbrMaterial> {
+    let out: Vec<PbrMaterial> = []
+    let .Some(mats) = root.get_view("materials") else { return out }
+    for i in 0..mats.len() {
+        let m = PbrMaterial.titanium()
+        if mats.at_view(i) is .Some(item) {
+            if item.get_view("pbrMetallicRoughness") is .Some(pbr) {
+                if pbr.get_view("baseColorFactor") is .Some(cf) && cf.len() >= 3 {
+                    m.r = (if cf.at_view(0) is .Some(v) { v.as_f64() ?? 0.72 } else { 0.72 }).to_f32()
+                    m.g = (if cf.at_view(1) is .Some(v) { v.as_f64() ?? 0.75 } else { 0.75 }).to_f32()
+                    m.b = (if cf.at_view(2) is .Some(v) { v.as_f64() ?? 0.80 } else { 0.80 }).to_f32()
+                    m.a = (if cf.at_view(3) is .Some(v) { v.as_f64() ?? 1.0 } else { 1.0 }).to_f32()
+                }
+                if pbr.get_view("metallicFactor") is .Some(mf) {
+                    m.metallic = (mf.as_f64() ?? 0.85).to_f32()
+                }
+                if pbr.get_view("roughnessFactor") is .Some(rf) {
+                    m.roughness = (rf.as_f64() ?? 0.28).to_f32()
+                }
+            }
+            if item.get_view("emissiveFactor") is .Some(ef) && ef.len() >= 3 {
+                m.er = (if ef.at_view(0) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                m.eg = (if ef.at_view(1) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                m.eb = (if ef.at_view(2) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+            }
+        }
+        out.push(m)
+    }
+    out
+}
+
+priv fn read_vec3_accessor(bin: [u8], views: [GlbBufferView], accs: [GlbAccessor], idx: u64) -> Vec<Vec3> fails { AssetError } {
+    if idx >= accs.len() { fail AssetError { message: "accessor index out of range" } }
+    let acc = accs[idx]
+    if acc.buffer_view >= views.len() { fail AssetError { message: "bufferView index out of range" } }
+    let bv = views[acc.buffer_view]
+    let stride = if bv.byte_stride > 0 { bv.byte_stride } else { acc.comps * component_byte_size(acc.component_type) }
+    let base = bv.byte_offset + acc.byte_offset
+    let out: Vec<Vec3> = Vec.with_capacity(acc.count)
+    for i in 0..acc.count {
+        let off = base + i * stride
+        let x = read_f32_le(bin, off)?
+        let y = read_f32_le(bin, off + 4)?
+        let z = read_f32_le(bin, off + 8)?
+        out.push(vec3(x, y, z))
+    }
+    out
+}
+
+priv fn read_f32_accessor(bin: [u8], views: [GlbBufferView], accs: [GlbAccessor], idx: u64) -> Vec<f32> fails { AssetError } {
+    if idx >= accs.len() { fail AssetError { message: "scalar accessor index out of range" } }
+    let acc = accs[idx]
+    if acc.buffer_view >= views.len() { fail AssetError { message: "bufferView index out of range" } }
+    let bv = views[acc.buffer_view]
+    let stride = if bv.byte_stride > 0 { bv.byte_stride } else { 4 }
+    let base = bv.byte_offset + acc.byte_offset
+    let out: Vec<f32> = Vec.with_capacity(acc.count)
+    for i in 0..acc.count {
+        out.push(read_f32_le(bin, base + i * stride)?)
+    }
+    out
+}
+
+priv fn read_vec4_or_vec3_accessor(bin: [u8], views: [GlbBufferView], accs: [GlbAccessor], idx: u64) -> Vec<[f32; 4]> fails { AssetError } {
+    if idx >= accs.len() { fail AssetError { message: "keyframe value accessor out of range" } }
+    let acc = accs[idx]
+    if acc.buffer_view >= views.len() { fail AssetError { message: "bufferView index out of range" } }
+    let bv = views[acc.buffer_view]
+    let stride = if bv.byte_stride > 0 { bv.byte_stride } else { acc.comps * 4 }
+    let base = bv.byte_offset + acc.byte_offset
+    let out: Vec<[f32; 4]> = Vec.with_capacity(acc.count)
+    for i in 0..acc.count {
+        let off = base + i * stride
+        let x = read_f32_le(bin, off)?
+        let y = read_f32_le(bin, off + 4)?
+        let z = read_f32_le(bin, off + 8)?
+        let w = if acc.comps >= 4 { read_f32_le(bin, off + 12)? } else { 1.0 }
+        out.push([x, y, z, w])
+    }
+    out
+}
+
+priv fn read_indices_accessor(bin: [u8], views: [GlbBufferView], accs: [GlbAccessor], idx: u64) -> Vec<u64> fails { AssetError } {
+    if idx >= accs.len() { fail AssetError { message: "indices accessor index out of range" } }
+    let acc = accs[idx]
+    if acc.buffer_view >= views.len() { fail AssetError { message: "bufferView index out of range" } }
+    let bv = views[acc.buffer_view]
+    let base = bv.byte_offset + acc.byte_offset
+    let out: Vec<u64> = Vec.with_capacity(acc.count)
+    if acc.component_type == 5123 {
+        let stride = if bv.byte_stride > 0 { bv.byte_stride } else { 2 }
+        for i in 0..acc.count { out.push(read_u16_le(bin, base + i * stride)?.to_u64()) }
+    } else if acc.component_type == 5125 {
+        let stride = if bv.byte_stride > 0 { bv.byte_stride } else { 4 }
+        for i in 0..acc.count { out.push(read_u32_le(bin, base + i * stride)?.to_u64()) }
+    } else if acc.component_type == 5121 {
+        let stride = if bv.byte_stride > 0 { bv.byte_stride } else { 1 }
+        for i in 0..acc.count {
+            let off = base + i * stride
+            if off >= bin.len() { fail AssetError { message: "unexpected EOF reading u8 index" } }
+            out.push(bin[off].to_u64())
+        }
+    } else {
+        fail AssetError { message: "unsupported index componentType ${acc.component_type}" }
+    }
+    out
+}
+
+priv fn parse_animations(root: std.json.Value, bin: [u8], views: [GlbBufferView], accs: [GlbAccessor]) -> Vec<AnimClip> fails { AssetError } {
+    let clips: Vec<AnimClip> = []
+    let .Some(anims) = root.get_view("animations") else { return clips }
+    for ai in 0..anims.len() {
+        let .Some(anim) = anims.at_view(ai) else { continue }
+        let name = if anim.get_view("name") is .Some(nv) { nv.as_str() ?? "Clip$ai" } else { "Clip$ai" }
+        let .Some(samplers) = anim.get_view("samplers") else { continue }
+        let .Some(channels_v) = anim.get_view("channels") else { continue }
+        let channels: Vec<AnimChannel> = []
+        let duration: f32 = 0.0
+        for ci in 0..channels_v.len() {
+            let .Some(ch) = channels_v.at_view(ci) else { continue }
+            let .Some(s_idx_v) = ch.get_view("sampler") else { continue }
+            let .Some(s_idx) = s_idx_v.as_u64() else { continue }
+            let .Some(target) = ch.get_view("target") else { continue }
+            let .Some(node_v) = target.get_view("node") else { continue }
+            let .Some(node_idx) = node_v.as_u64() else { continue }
+            let .Some(path_v) = target.get_view("path") else { continue }
+            let .Some(path_s) = path_v.as_str_view() else { continue }
+            let anim_path: Option<AnimPath> = match path_s.to_owned() {
+                "translation" => .Some(.Translation)
+                "rotation" => .Some(.Rotation)
+                "scale" => .Some(.Scale)
+                _ => .None
+            }
+            let .Some(path_kind) = anim_path else { continue }
+            let .Some(samp) = samplers.at_view(s_idx) else { continue }
+            let .Some(in_acc) = samp.get_view("input") else { continue }
+            let .Some(out_acc) = samp.get_view("output") else { continue }
+            let .Some(in_i) = in_acc.as_u64() else { continue }
+            let .Some(out_i) = out_acc.as_u64() else { continue }
+            let times = read_f32_accessor(bin, views, accs, in_i)?
+            let values = read_vec4_or_vec3_accessor(bin, views, accs, out_i)?
+            if times.len() > 0 {
+                let last_t = times[times.len() - 1]
+                duration = std.f32.max(duration, last_t)
+            }
+            channels.push(AnimChannel { node_index: node_idx, path: path_kind, times: move times, values: move values })
+        }
+        if channels.len() > 0 {
+            clips.push(AnimClip { name, duration, channels: move channels })
+        }
+    }
+    clips
+}
+
+/// Parse a binary glTF 2.0 (`.glb`) payload into a studio `AssetScene`.
+pub fn parse_glb_bytes(name: str, path: str, bytes: [u8]) -> AssetScene fails { AssetError } {
+    if bytes.len() < 20 { fail AssetError { message: "GLB file too small" } }
+    let magic = read_u32_le(bytes, 0)?
+    let version = read_u32_le(bytes, 4)?
+    if magic != GLB_MAGIC || version != 2u32 {
+        fail AssetError { message: "invalid GLB header (expected glTF 2.0)" }
+    }
+    let digest = std.enc.hex_32(std.crypto.sha256(bytes))
+
+    // Walk chunks: JSON chunk followed by BIN chunk.
+    let at: u64 = 12
+    let json_start: u64 = 0
+    let json_end: u64 = 0
+    let bin_start: u64 = 0
+    let bin_end: u64 = 0
+    while at + 8 <= bytes.len() {
+        let clen = read_u32_le(bytes, at)?.to_u64()
+        let ctype = read_u32_le(bytes, at + 4)?
+        let body_start = at + 8
+        let body_end = body_start + clen
+        if body_end > bytes.len() { fail AssetError { message: "truncated GLB chunk" } }
+        if ctype == GLB_CHUNK_JSON && json_end == 0 {
+            json_start = body_start
+            json_end = body_end
+        } else if ctype == GLB_CHUNK_BIN && bin_end == 0 {
+            bin_start = body_start
+            bin_end = body_end
+        }
+        at = body_end
+    }
+    if json_end <= json_start || bin_end <= bin_start {
+        fail AssetError { message: "GLB missing JSON or BIN chunk" }
+    }
+
+    let root = std.json.Value.parse_bytes(bytes[json_start..json_end]) catch {
+        _ => fail AssetError { message: "malformed JSON chunk inside GLB" }
+    }
+    let bin = bytes[bin_start..bin_end]
+    let views = parse_buffer_views(root)
+    let accs = parse_accessors(root)
+    let materials = parse_materials(root)
+    let clips = parse_animations(root, bin, views.view_of(), accs.view_of())?
+
+    let .Some(meshes_v) = root.get_view("meshes") else { fail AssetError { message: "GLB has no meshes array" } }
+    let submeshes: Vec<SubMesh> = []
+    let scene_bounds = Aabb.empty()
+    let total_verts: u64 = 0
+
+    // Walk nodes (or fall back to meshes directly if nodes are absent).
+    let nodes_opt = root.get_view("nodes")
+    let node_count: u64 = if nodes_opt is .Some(nv) { nv.len() } else { 0 }
+
+    for ni in 0..node_count {
+        let .Some(nv) = nodes_opt else { break }
+        let .Some(node) = nv.at_view(ni) else { continue }
+        let .Some(mesh_v) = node.get_view("mesh") else { continue }
+        let .Some(mesh_idx) = mesh_v.as_u64() else { continue }
+        let .Some(mesh_obj) = meshes_v.at_view(mesh_idx) else { continue }
+        let sub_name = if node.get_view("name") is .Some(s) { s.as_str() ?? "Node$ni" } else { "Node$ni" }
+
+        let base_t = Vec3.zero()
+        if node.get_view("translation") is .Some(tv) && tv.len() >= 3 {
+            base_t = vec3(
+                (if tv.at_view(0) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }).to_f32(),
+                (if tv.at_view(1) is .Some(y) { y.as_f64() ?? 0.0 } else { 0.0 }).to_f32(),
+                (if tv.at_view(2) is .Some(z) { z.as_f64() ?? 0.0 } else { 0.0 }).to_f32(),
+            )
+        }
+        let base_r = Quat.identity()
+        if node.get_view("rotation") is .Some(rv) && rv.len() >= 4 {
+            base_r = Quat {
+                x: (if rv.at_view(0) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                y: (if rv.at_view(1) is .Some(y) { y.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                z: (if rv.at_view(2) is .Some(z) { z.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                w: (if rv.at_view(3) is .Some(w) { w.as_f64() ?? 1.0 } else { 1.0 }).to_f32()
+            }.normalize()
+        }
+        let base_s = vec3(1.0, 1.0, 1.0)
+        if node.get_view("scale") is .Some(sv) && sv.len() >= 3 {
+            base_s = vec3(
+                (if sv.at_view(0) is .Some(x) { x.as_f64() ?? 1.0 } else { 1.0 }).to_f32(),
+                (if sv.at_view(1) is .Some(y) { y.as_f64() ?? 1.0 } else { 1.0 }).to_f32(),
+                (if sv.at_view(2) is .Some(z) { z.as_f64() ?? 1.0 } else { 1.0 }).to_f32(),
+            )
+        }
+
+        let .Some(prims) = mesh_obj.get_view("primitives") else { continue }
+        for pi in 0..prims.len() {
+            let .Some(prim) = prims.at_view(pi) else { continue }
+            let .Some(attrs) = prim.get_view("attributes") else { continue }
+            let .Some(pos_v) = attrs.get_view("POSITION") else { continue }
+            let .Some(pos_acc) = pos_v.as_u64() else { continue }
+            let positions = read_vec3_accessor(bin, views.view_of(), accs.view_of(), pos_acc)?
+            let normals_opt: Option<Vec<Vec3>> = if attrs.get_view("NORMAL") is .Some(nv2) {
+                if nv2.as_u64() is .Some(n_acc) { .Some(read_vec3_accessor(bin, views.view_of(), accs.view_of(), n_acc)?) } else { .None }
+            } else { .None }
+
+            let indices: Vec<u64> = if prim.get_view("indices") is .Some(iv) {
+                if iv.as_u64() is .Some(i_acc) { read_indices_accessor(bin, views.view_of(), accs.view_of(), i_acc)? } else { [] }
+            } else {
+                let seq: Vec<u64> = Vec.with_capacity(positions.len())
+                for k in 0..positions.len() { seq.push(k) }
+                seq
+            }
+
+            let mat = PbrMaterial.titanium()
+            if prim.get_view("material") is .Some(mv) {
+                if mv.as_u64() is .Some(mi) && mi < materials.len() { mat = materials[mi] }
+            }
+
+            let verts: Vec<Vertex> = Vec.with_capacity(indices.len())
+            let tri_count = indices.len() / 3
+            for ti in 0..tri_count {
+                let i0 = indices[ti * 3]
+                let i1 = indices[ti * 3 + 1]
+                let i2 = indices[ti * 3 + 2]
+                if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() { continue }
+                let p0 = positions[i0]
+                let p1 = positions[i1]
+                let p2 = positions[i2]
+                let face_n = p1.sub(p0).cross(p2.sub(p0)).normalize()
+                let (n0, n1, n2) = match normals_opt {
+                    .Some(ns) if i0 < ns.len() && i1 < ns.len() && i2 < ns.len() => (ns[i0].normalize(), ns[i1].normalize(), ns[i2].normalize())
+                    _ => (face_n, face_n, face_n)
+                }
+                push_triangle(mut verts, p0, n0, p1, n1, p2, n2)
+            }
+            if verts.len() == 0 { continue }
+            let local_b = compute_vertex_bounds(verts.view_of())
+            let world_m = Mat4.from_trs(base_t, base_r, base_s)
+            scene_bounds.include(world_m.transform_point(local_b.min))
+            scene_bounds.include(world_m.transform_point(local_b.max))
+            total_verts += verts.len()
+            submeshes.push(SubMesh {
+                name: sub_name.clone()
+                node_index: ni
+                material: mat
+                base_translation: base_t
+                base_rotation: base_r
+                base_scale: base_s
+                vertices: move verts
+                local_bounds: local_b
+            })
+        }
+    }
+
+    if submeshes.len() == 0 {
+        fail AssetError { message: "GLB contains no renderable triangle primitives" }
+    }
+
+    AssetScene {
+        name: name.clone()
+        path: path.clone()
+        format: .Glb
+        sha256: digest
+        submeshes: move submeshes
+        clips: move clips
+        bounds: scene_bounds
+        vertex_count: total_verts
+        triangle_count: total_verts / 3
+    }
+}
+
+/// Load a binary glTF 2.0 (`.glb`) file from disk.
+pub fn load_glb_file(name: str, path: str) -> AssetScene needs { std.sys.Fs } fails { AssetError, std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    parse_glb_bytes(name, path, raw.view_of())?
+}

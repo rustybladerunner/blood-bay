@@ -1,0 +1,128 @@
+/// Directory auto-watcher and live hot-reload state for AI-agent 3D workflows.
+namespace blood_bay
+
+/// Summary of one discovered asset file in the watched folder.
+pub struct WatchedAsset {
+    pub name: str
+    pub path: str
+    pub format: AssetFormat
+    pub size: u64
+    pub modified_ns: i64
+    pub sha256: str = ""
+}
+
+/// Event produced when the watched directory detects an overwrite or new asset.
+pub struct WatchChange {
+    pub path: str
+    pub name: str
+    pub format: AssetFormat
+    pub reload_ms: f32
+}
+
+/// Polled directory watcher that detects overwrites by size/mtime + SHA-256 verification.
+pub struct DirWatcher {
+    pub dir: str
+    pub assets: Vec<WatchedAsset> = []
+    pub reference_image: Option<str> = .None
+    pub reload_count: u64 = 0
+    pub last_reload_ms: f32 = 0.0
+    pub last_poll_ns: u64 = 0
+    pub poll_interval_ns: u64 = 250_000_000u64
+}
+
+priv fn ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let start = s.len() - suffix.len()
+    let tail: view str = s[start..s.len()]
+    tail.eq_fold(suffix)
+}
+
+priv fn classify_asset(name: str) -> Option<AssetFormat> {
+    if ends_with_ci(name, ".glb") { .Some(.Glb) }
+    else if ends_with_ci(name, ".obj") { .Some(.Obj) }
+    else { .None }
+}
+
+priv fn is_reference_image(name: str) -> bool {
+    ends_with_ci(name, ".png")
+}
+
+/// Scan a directory once and populate the initial list of discovered `.glb` / `.obj` assets.
+pub fn DirWatcher.open(dir: str) -> DirWatcher needs { std.sys.Fs } {
+    let w = DirWatcher { dir: dir.clone() }
+    let _ = w.scan_initial()
+    w
+}
+
+priv fn DirWatcher.scan_initial(mut w: DirWatcher) -> u64 needs { std.sys.Fs } {
+    w.assets.clear()
+    w.reference_image = .None
+    if w.dir.is_empty() { return 0 }
+    let entries = std.sys.Fs.list(w.dir) catch { std.sys.IoError { .. } => return 0 }
+    // Sort names deterministically so asset order is stable across OSes.
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    for name in names {
+        let full = std.path.join(w.dir, name)
+        if is_reference_image(name) && w.reference_image.is_none() {
+            w.reference_image = .Some(full.clone())
+        }
+        if classify_asset(name) is .Some(fmt) {
+            let st = std.sys.Fs.stat(full) catch { std.sys.IoError { .. } => continue }
+            w.assets.push(WatchedAsset {
+                name: name.clone()
+                path: full
+                format: fmt
+                size: st.len
+                modified_ns: st.modified.ns
+            })
+        }
+    }
+    w.assets.len()
+}
+
+/// Poll the watched directory; returns `.Some(WatchChange)` if `active_path` (or a new file) changed.
+pub fn DirWatcher.poll(mut w: DirWatcher, active_path: str, now_ns: u64) -> Option<WatchChange> needs { std.sys.Fs } {
+    if w.dir.is_empty() { return .None }
+    if w.last_poll_ns > 0 && now_ns >= w.last_poll_ns && now_ns - w.last_poll_ns < w.poll_interval_ns {
+        return .None
+    }
+    w.last_poll_ns = now_ns
+
+    // Fast stat check on the active asset first.
+    if !active_path.is_empty() {
+        for a in mut w.assets {
+            if a.path == active_path {
+                let st = std.sys.Fs.stat(active_path) catch { std.sys.IoError { .. } => return .None }
+                if st.len != a.size || st.modified.ns != a.modified_ns {
+                    let t0 = std.perf.now_ns()
+                    let raw = std.sys.Fs.read(active_path) catch { std.sys.IoError { .. } => return .None }
+                    let hash = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+                    let dt_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+                    a.size = st.len
+                    a.modified_ns = st.modified.ns
+                    if hash != a.sha256 {
+                        a.sha256 = hash
+                        w.reload_count += 1
+                        w.last_reload_ms = dt_ms.to_f32()
+                        return .Some(WatchChange {
+                            path: a.path.clone()
+                            name: a.name.clone()
+                            format: a.format
+                            reload_ms: w.last_reload_ms
+                        })
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Record the initial SHA-256 digest of a tracked path once loaded.
+pub fn DirWatcher.record_hash(mut w: DirWatcher, path: str, sha256: str) {
+    for a in mut w.assets {
+        if a.path == path { a.sha256 = sha256.clone() }
+    }
+}

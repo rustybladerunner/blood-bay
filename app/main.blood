@@ -1,0 +1,859 @@
+/// Blood Bay native desktop application entry point:
+/// orchestrates `bgpu` 4x MSAA rendering with 5 live studio HDRI lighting rigs, `bbox3d` 60 FPS
+/// physics simulation, live directory watch, `.blood-bay/feedback.json` + clipboard export,
+/// and deterministic headless capture.
+namespace blood_bay
+
+/// Parsed CLI options for interactive review or deterministic offscreen screenshot/video capture.
+pub struct CliOptions {
+    pub dir: str = "examples/studio_assets"
+    pub ref_path: str = ""
+    pub initial_scene: str = "synth"
+    pub initial_mode: RenderMode = .Pbr
+    pub initial_lighting: StudioLighting = .SoftOctabox
+    pub initial_frame: u64 = 0
+    pub show_lights: bool = true
+    pub hdri_bg: bool = false
+    pub exposure: f32 = 1.15
+    pub show_pip: bool = true
+    pub turntable: bool = false
+    pub auto_pin: bool = false
+    pub send_feedback: bool = false
+    pub note: str = ""
+    pub snap_path: str = ""
+    pub video_dir: str = ""
+    pub video_frames: u64 = 900
+    pub feedback_base_dir: str = "."
+    pub show_help: bool = false
+}
+
+priv fn parse_mode_str(s: str) -> RenderMode {
+    match s {
+        "wireframe" | "wire" => .Wireframe
+        "normals" | "normal" => .Normals
+        "bounds" | "aabb" => .Bounds
+        _ => .Pbr
+    }
+}
+
+priv fn parse_lighting_str(s: str) -> StudioLighting {
+    match s {
+        "photo" | "photography" => .PhotographyStudio
+        "contrast" | "contrasting" => .ContrastingLights
+        "fill" | "broad" => .BroadFill
+        "noir" | "rim" => .NoirRim
+        _ => .SoftOctabox
+    }
+}
+
+pub fn parse_cli(args: [str]) -> CliOptions {
+    let opts = CliOptions {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            opts.show_help = true
+        } else if a == "--dir" && i + 1 < args.len() {
+            i += 1
+            opts.dir = args[i].clone()
+        } else if a == "--ref" && i + 1 < args.len() {
+            i += 1
+            opts.ref_path = args[i].clone()
+        } else if a == "--scene" && i + 1 < args.len() {
+            i += 1
+            opts.initial_scene = args[i].clone()
+        } else if a == "--mode" && i + 1 < args.len() {
+            i += 1
+            opts.initial_mode = parse_mode_str(args[i])
+        } else if a == "--lighting" && i + 1 < args.len() {
+            i += 1
+            opts.initial_lighting = parse_lighting_str(args[i])
+        } else if a == "--exposure" && i + 1 < args.len() {
+            i += 1
+            opts.exposure = (std.num.parse_f64(args[i]) ?? 1.15).to_f32()
+        } else if a == "--frame" && i + 1 < args.len() {
+            i += 1
+            opts.initial_frame = std.num.parse_u64(args[i]) ?? 0
+        } else if a == "--note" && i + 1 < args.len() {
+            i += 1
+            opts.note = args[i].clone()
+        } else if a == "--snap" && i + 1 < args.len() {
+            i += 1
+            opts.snap_path = args[i].clone()
+        } else if a == "--video-dir" && i + 1 < args.len() {
+            i += 1
+            opts.video_dir = args[i].clone()
+        } else if a == "--frames" && i + 1 < args.len() {
+            i += 1
+            opts.video_frames = std.num.parse_u64(args[i]) ?? 900
+        } else if a == "--feedback-dir" && i + 1 < args.len() {
+            i += 1
+            opts.feedback_base_dir = args[i].clone()
+        } else if a == "--lights" {
+            opts.show_lights = true
+        } else if a == "--no-lights" {
+            opts.show_lights = false
+        } else if a == "--hdri-bg" {
+            opts.hdri_bg = true
+        } else if a == "--pip" {
+            opts.show_pip = true
+        } else if a == "--no-pip" {
+            opts.show_pip = false
+        } else if a == "--turntable" {
+            opts.turntable = true
+        } else if a == "--pin" {
+            opts.auto_pin = true
+        } else if a == "--send-feedback" {
+            opts.send_feedback = true
+        }
+        i += 1
+    }
+    opts
+}
+
+priv struct LoadedAssetEntry {
+    scene: AssetScene
+    mesh_base: u64
+}
+
+priv fn short_tab_name(name: str, fmt: AssetFormat) -> str {
+    if name.contains("synth") { return "Synth Deck · .glb" }
+    if name.contains("gyro") { return "Gyro Core · .glb" }
+    if name.contains("turbine") { return "Turbine · .obj" }
+    let base = if name.ends_with(".glb") || name.ends_with(".obj") {
+        let cut: view str = name[0..(name.len() - 4)]
+        cut.to_owned()
+    } else {
+        name.clone()
+    }
+    let ext = match fmt { .Glb => ".glb", .Obj => ".obj", .Sim => ".sim" }
+    "$base$ext"
+}
+
+priv fn build_scene_draws(
+    state: UiState,
+    loaded: [LoadedAssetEntry],
+    sim: PhysicsSim,
+    chamfer_mesh: u64,
+    sphere_mesh: u64,
+) -> (Vec<DrawInstance>, Vec<LineVertex>, Aabb) {
+    let draws: Vec<DrawInstance> = []
+    let lines: Vec<LineVertex> = []
+    let time_s = state.frame.to_f32() / 60.0
+    let bounds = Aabb { min: vec3(-1.5, 0.0, -1.5), max: vec3(1.5, 2.5, 1.5) }
+
+    match state.active_scene {
+        .PhysicsSim => {
+            let f = sim.frame_view(state.frame)
+            bounds = sim.frame_bounds(state.frame)
+            for i in 0..sim.bodies.len() {
+                if i >= f.poses.len() { break }
+                let spec = sim.bodies[i]
+                let model = sim.body_matrix(state.frame, i)
+                let mesh_idx = match spec.kind { .ChamferBox => chamfer_mesh, .SmoothSphere => sphere_mesh }
+                draws.push(DrawInstance { mesh_idx, model, material: spec.material })
+                if state.mode == .Bounds {
+                    let p = f.poses[i].position
+                    let r = spec.half_extents.length() * 0.72
+                    let bb = Aabb { min: vec3(p.x - r, p.y - r, p.z - r), max: vec3(p.x + r, p.y + r, p.z + r) }
+                    push_aabb_lines(mut lines, bb, 0.25, 0.72, 0.96, 0.65)
+                }
+            }
+        }
+        .Asset(idx) => {
+            if idx < loaded.len() {
+                let entry = loaded[idx]
+                bounds = entry.scene.bounds
+                for si in 0..entry.scene.submeshes.len() {
+                    let sub = entry.scene.submeshes[si]
+                    let model = entry.scene.eval_submesh_transform(sub, time_s)
+                    draws.push(DrawInstance { mesh_idx: entry.mesh_base + si, model, material: sub.material })
+                    if state.mode == .Bounds {
+                        let wb = Aabb.empty()
+                        wb.include(model.transform_point(sub.local_bounds.min))
+                        wb.include(model.transform_point(sub.local_bounds.max))
+                        push_aabb_lines(mut lines, wb, 0.25, 0.76, 0.98, 0.75)
+                    }
+                }
+            }
+        }
+    }
+
+    if state.mode == .Bounds {
+        push_aabb_lines(mut lines, bounds, 0.98, 0.74, 0.18, 0.95)
+        push_line(mut lines, vec3(0.0, 0.01, 0.0), vec3(1.1, 0.01, 0.0), 0.95, 0.22, 0.30, 1.0)
+        push_line(mut lines, vec3(0.0, 0.01, 0.0), vec3(0.0, 1.11, 0.0), 0.25, 0.88, 0.45, 1.0)
+        push_line(mut lines, vec3(0.0, 0.01, 0.0), vec3(0.0, 0.01, 1.1), 0.28, 0.56, 0.98, 1.0)
+    }
+
+    if state.pin.active {
+        push_pin_gizmo(mut lines, state.pin.world_pos, state.pin.surface_normal)
+    }
+
+    (move draws, move lines, bounds)
+}
+
+priv fn active_camera_bounds(state: UiState, loaded: [LoadedAssetEntry], sim: PhysicsSim) -> Aabb {
+    match state.active_scene {
+        .PhysicsSim => sim.bounds
+        .Asset(idx) => if idx < loaded.len() { loaded[idx].scene.bounds } else { Aabb { min: vec3(-1.2, 0.0, -1.2), max: vec3(1.2, 2.2, 1.2) } }
+    }
+}
+
+priv fn world_error_name(e: bbox3d.WorldError) -> str {
+    match e {
+        .StaleId => "stale body/shape id"
+        .InvalidInput => "invalid physics input"
+        .TooManyShapes => "shape limit exceeded"
+        .NotStatic => "static body required"
+        .WrongJointType => "wrong joint type"
+    }
+}
+
+priv fn apply_camera_preset(mut state: UiState, loaded: [LoadedAssetEntry], sim: PhysicsSim) {
+    let b = active_camera_bounds(state, loaded, sim)
+    state.camera.frame_bounds(b)
+    match state.active_scene {
+        .PhysicsSim => {
+            state.camera.target = vec3(0.0, 1.25, 0.0)
+            state.camera.azimuth = 0.48
+            state.camera.elevation = 0.28
+            state.camera.distance = 6.8
+        }
+        .Asset(idx) => {
+            if idx < loaded.len() && loaded[idx].scene.name.contains("synth") {
+                let shift_x: f32 = if state.show_lights { -0.28 } else { 0.0 }
+                let shift_z: f32 = if state.show_lights { 0.18 } else { 0.08 }
+                state.camera.target = vec3(shift_x, 0.14, shift_z)
+                state.camera.azimuth = 0.42
+                state.camera.elevation = 0.56
+                state.camera.distance = 4.12
+            } else if idx < loaded.len() && loaded[idx].scene.name.contains("turbine") {
+                state.camera.target = vec3(0.0, 0.42, 0.0)
+                state.camera.azimuth = 0.54
+                state.camera.elevation = 0.52
+                state.camera.distance = 3.55
+            } else {
+                state.camera.azimuth = 0.56
+                state.camera.elevation = 0.30
+            }
+        }
+    }
+}
+
+priv fn pick_3d_pin(state: UiState, loaded: [LoadedAssetEntry], sim: PhysicsSim, u: f32, v: f32) -> DefectPin {
+    let aspect = VP_W.to_f32() / VP_H.to_f32()
+    let ray = state.camera.ray_from_uv(u, v, aspect)
+    let time_s = state.frame.to_f32() / 60.0
+    let hit_opt: Option<RayHit> = match state.active_scene {
+        .PhysicsSim => sim.raycast(ray, state.frame)
+        .Asset(idx) => if idx < loaded.len() { loaded[idx].scene.raycast(ray, time_s) } else { .None }
+    }
+    let hit = hit_opt ?? (ray_intersect_ground(ray) ?? RayHit { t: 1.0, point: state.camera.target, normal: vec3(0.0, 1.0, 0.0) })
+    DefectPin { active: true, world_pos: hit.point, surface_normal: hit.normal, screen_u: u, screen_v: v }
+}
+
+priv fn swizzle_bgra_to_rgba(mut pixels: [u8]) {
+    let count = pixels.len() / 4
+    for i in 0..count {
+        let p = i * 4
+        let b = pixels[p]
+        pixels[p] = pixels[p + 2]
+        pixels[p + 2] = b
+    }
+}
+
+priv fn save_window_png(sh: ui.Window, path: str) needs { ui.WindowHost, std.sys.Fs } fails { AssetError, std.sys.IoError } {
+    let dim = sh.pixel_size()
+    let byte_len = dim.w.to_u64() * dim.h.to_u64() * 4
+    let buf = Vec.filled<u8>(byte_len, 0u8)
+    let got = sh.read_pixels(mut buf.items.slice_mut(0, byte_len))
+    if got != byte_len { fail AssetError { message: "incomplete window pixel readback ($got / $byte_len)" } }
+    swizzle_bgra_to_rgba(mut buf.items.slice_mut(0, byte_len))
+    let img = image.Image { w: dim.w, h: dim.h, pixels: move buf }
+    let png = image.png_encode(img) catch {
+        err => fail AssetError { message: "PNG encode failed for $path: $err" }
+    }
+    std.sys.Fs.write_atomic(path, png.view_of())?
+}
+
+priv fn load_reference_png(path: str) -> Option<(Vec<u8>, u32, u32)> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    let img = image.decode(raw.view_of(), image.Caps {}) catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None
+    }
+    if img.w == 0 || img.h == 0 { return .None }
+    .Some((move img.pixels, img.w, img.h))
+}
+
+priv fn render_and_upload(
+    renderer: StudioRenderer,
+    mut sh: ui.Window,
+    mut state: UiState,
+    loaded: [LoadedAssetEntry],
+    sim: PhysicsSim,
+    ref_png: Option<(Vec<u8>, u32, u32)>,
+) -> Vec<u8> needs { bgpu.Gpu, std.Log, ui.WindowHost } fails { bgpu.Error } {
+    let t0 = std.perf.now_ns()
+    let (draws, lines, bounds) = build_scene_draws(state, loaded, sim, renderer.chamfer_box_mesh, renderer.sphere_mesh)
+    let time_s = state.frame.to_f32() / 60.0
+    let main_req = RenderRequest {
+        target: .Main
+        camera: state.camera
+        mode: state.mode
+        lighting: state.lighting
+        exposure: state.exposure
+        backdrop: if state.hdri_bg { .HdriDome } else { .StudioCyclorama }
+        time_s
+        scene_bounds: bounds
+    }
+    let main_px = renderer.render_frame(main_req, draws.view_of(), lines.view_of())?
+    let _ = sh.upload_external(state.main_slot, main_px.view_of(), VP_W.to_u64(), VP_H.to_u64(), .Rgba8)
+
+    if state.show_pip {
+        if ref_png is .Some((px, rw, rh)) {
+            state.pip_is_png = true
+            let _ = sh.upload_external(state.pip_slot, px.view_of(), rw.to_u64(), rh.to_u64(), .Rgba8)
+        } else {
+            state.pip_is_png = false
+            let pip_cam = state.camera
+            pip_cam.azimuth = state.camera.azimuth + 1.15
+            pip_cam.elevation = std.f32.clamp(state.camera.elevation + 0.16, 0.25, 1.15)
+            pip_cam.distance = state.camera.distance * 1.08
+            let pip_mode: RenderMode = if state.mode == .Pbr { .Wireframe } else { .Pbr }
+            let pip_req = RenderRequest {
+                target: .Pip
+                camera: pip_cam
+                mode: pip_mode
+                lighting: state.lighting
+                exposure: state.exposure
+                backdrop: .StudioCyclorama
+                time_s
+                scene_bounds: bounds
+            }
+            let pip_px = renderer.render_frame(pip_req, draws.view_of(), lines.view_of())?
+            let _ = sh.upload_external(state.pip_slot, pip_px.view_of(), PIP_W.to_u64(), PIP_H.to_u64(), .Rgba8)
+        }
+    }
+
+    let elapsed_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    state.render_ms = elapsed_ms.to_f32()
+    state.scene_dirty = false
+    main_px
+}
+
+priv fn dispatch_feedback(
+    base_dir: str,
+    sh: ui.Window,
+    mut state: UiState,
+    loaded: [LoadedAssetEntry],
+    viewport_rgba: [u8],
+) needs { ui.WindowHost, std.sys.Fs } {
+    state.feedback_count += 1
+    let id = state.feedback_count
+    let (asset_name, fmt, sha) = match state.active_scene {
+        .PhysicsSim => ("monolith_vault.bbox3d", AssetFormat.Sim, "bbox3d-deterministic-v0.2.2")
+        .Asset(idx) => {
+            if idx < loaded.len() {
+                (loaded[idx].scene.path.clone(), loaded[idx].scene.format, loaded[idx].scene.sha256.clone())
+            } else {
+                ("unknown", AssetFormat.Obj, "")
+            }
+        }
+    }
+    let snap_rel = ".blood-bay/snapshots/review-${fmt_u64_pad3(id)}.png"
+    let pkt = make_feedback_packet(
+        id, asset_name, fmt, sha, state.reload_count + 1,
+        state.frame, state.frame.to_f32() / 60.0,
+        state.active_scene == .PhysicsSim,
+        state.mode, state.camera, state.pin, state.category, state.note, snap_rel,
+    )
+    let prompt = pkt.agent_prompt.clone()
+    let write_res: Option<(str, str)> = try { write_feedback_bundle(base_dir, pkt, viewport_rgba, VP_W, VP_H)? }
+    if write_res is .Some((json_p, _snap_p)) {
+        state.last_feedback_json = json_p
+        state.last_feedback_snap = snap_rel
+        state.clipboard_ok = sh.clipboard_write(prompt)
+    }
+}
+
+priv fn reload_active_asset(
+    mut renderer: StudioRenderer,
+    mut state: UiState,
+    mut loaded: Vec<LoadedAssetEntry>,
+    mut watcher: DirWatcher,
+) needs { bgpu.Gpu, std.Log, std.sys.Fs } {
+    let .Asset(idx) = state.active_scene else { return }
+    if idx >= loaded.len() { return }
+    let old_name = loaded[idx].scene.name.clone()
+    let old_path = loaded[idx].scene.path.clone()
+    let old_fmt = loaded[idx].scene.format
+    let t0 = std.perf.now_ns()
+    let fresh_opt: Option<AssetScene> = match old_fmt {
+        .Glb => (try { load_glb_file(old_name, old_path)? }).ok()
+        .Obj => (try { load_obj_file(old_name, old_path)? }).ok()
+        .Sim => .None
+    }
+    let .Some(fresh) = fresh_opt else { return }
+    let mesh_base = renderer.upload_asset(fresh)
+    watcher.record_hash(fresh.path, fresh.sha256)
+    state.assets[idx] = AssetTabInfo {
+        name: fresh.name.clone()
+        short_label: short_tab_name(fresh.name, fresh.format)
+        path: fresh.path.clone()
+        format: fresh.format
+        sha256: fresh.sha256.clone()
+        verts: fresh.vertex_count
+        tris: fresh.triangle_count
+    }
+    loaded[idx] = LoadedAssetEntry { scene: move fresh, mesh_base }
+    state.reload_count += 1
+    state.last_reload_ms = ((std.perf.now_ns() - t0).to_f64() / 1_000_000.0).to_f32()
+    state.scene_dirty = true
+}
+
+priv fn find_asset_idx(loaded: [LoadedAssetEntry], substr: str) -> u64 {
+    for i in 0..loaded.len() {
+        if loaded[i].scene.name.contains(substr) { return i }
+    }
+    0
+}
+
+/// Choreograph a 15-second (900-frame @ 60 FPS) showcase video spanning every Blood Bay feature:
+/// -   0..210 (3.5s): CNC Field Synth (`synth_deck.glb`) turntable cycling live HDRI studio lighting rigs & HDRI bg
+/// - 210..330 (2.0s): Synth Deck clinical technical-art inspection modes (Wireframe -> Normals -> Bounds)
+/// - 330..450 (2.0s): Sculpted Gyro Core (`studio_gyro.glb`) metallic precession under Contrasting Studio Lights
+/// - 450..720 (4.5s): Live `bbox3d` 40-body Kinetic Monolith Demolition impact & debris cascade
+/// - 720..900 (3.0s): Synth Deck close-up -> 3D Defect Pin on crimson encoder -> One-Click Send to Agent!
+priv fn apply_video_choreography(
+    frame_idx: u64,
+    mut state: UiState,
+    loaded: [LoadedAssetEntry],
+    mut sim: PhysicsSim,
+) fails { bbox3d.WorldError } {
+    let synth_idx = find_asset_idx(loaded, "synth")
+    let gyro_idx = find_asset_idx(loaded, "gyro")
+
+    if frame_idx < 210 {
+        state.active_scene = .Asset(synth_idx)
+        state.mode = .Pbr
+        state.show_lights = true
+        state.show_pip = true
+        state.pin.active = false
+        state.frame = (frame_idx * 300 / 210) % 300
+        state.camera.target = vec3(-0.28, 0.14, 0.18)
+        state.camera.azimuth = 0.36 + frame_idx.to_f32() * 0.011
+        state.camera.elevation = 0.56 + std.f32.sin(frame_idx.to_f32() * 0.025) * 0.06
+        state.camera.distance = 4.10
+        if frame_idx < 70 {
+            state.lighting = .SoftOctabox
+            state.hdri_bg = false
+            state.exposure = 1.15
+        } else if frame_idx < 140 {
+            state.lighting = .PhotographyStudio
+            state.hdri_bg = true
+            state.exposure = 1.18
+        } else {
+            state.lighting = .NoirRim
+            state.hdri_bg = false
+            state.exposure = 1.24
+        }
+    } else if frame_idx < 330 {
+        state.active_scene = .Asset(synth_idx)
+        state.show_lights = false
+        state.hdri_bg = false
+        state.lighting = .SoftOctabox
+        state.exposure = 1.15
+        state.frame = (frame_idx * 300 / 210) % 300
+        state.camera.target = vec3(0.0, 0.14, 0.08)
+        state.camera.azimuth = 0.36 + frame_idx.to_f32() * 0.011
+        state.camera.elevation = 0.58
+        state.camera.distance = 3.60
+        if frame_idx < 250 {
+            state.mode = .Wireframe
+            state.show_pip = true
+        } else if frame_idx < 290 {
+            state.mode = .Normals
+            state.show_pip = true
+        } else {
+            state.mode = .Bounds
+            state.show_pip = false
+        }
+    } else if frame_idx < 450 {
+        let local = frame_idx - 330
+        state.active_scene = .Asset(gyro_idx)
+        state.mode = if local < 85 { .Pbr } else { .Wireframe }
+        state.lighting = .ContrastingLights
+        state.show_lights = local < 85
+        state.hdri_bg = false
+        state.show_pip = true
+        state.frame = (local * 2) % 300
+        state.camera.target = if local < 85 { vec3(-0.18, 1.16, 0.08) } else { vec3(0.0, 1.16, 0.0) }
+        state.camera.azimuth = 0.45 + local.to_f32() * 0.016
+        state.camera.elevation = 0.30
+        state.camera.distance = 4.45
+    } else if frame_idx < 720 {
+        let sim_f = std.num.min(frame_idx - 450, 269u64)
+        sim.ensure_frame(sim_f)?
+        let snap = sim.frame_view(sim_f)
+        state.active_scene = .PhysicsSim
+        state.lighting = .PhotographyStudio
+        state.show_lights = false
+        state.hdri_bg = false
+        state.mode = if sim_f >= 180 && sim_f < 225 { .Bounds } else { .Pbr }
+        state.show_pip = sim_f < 180 || sim_f >= 225
+        state.frame = sim_f
+        state.sim_awake = snap.awake_count
+        state.sim_contacts = snap.contact_count
+        state.camera.target = vec3(0.0, 1.15, 0.0)
+        state.camera.azimuth = 0.38 + sim_f.to_f32() * 0.0048
+        state.camera.elevation = 0.28 + std.f32.sin(sim_f.to_f32() * 0.018) * 0.06
+        state.camera.distance = 6.70 - std.f32.min(sim_f.to_f32() * 0.003, 0.55)
+    } else {
+        let local = frame_idx - 720
+        state.active_scene = .Asset(synth_idx)
+        state.mode = .Pbr
+        state.lighting = .NoirRim
+        state.show_lights = true
+        state.hdri_bg = false
+        state.show_pip = true
+        state.exposure = 1.22
+        state.frame = (90 + local) % 300
+        state.camera.target = vec3(-0.26, 0.16, 0.16)
+        state.camera.azimuth = 0.40 + local.to_f32() * 0.004
+        state.camera.elevation = 0.56
+        state.camera.distance = 3.95
+        if local == 0 {
+            state.pin = pick_3d_pin(state, loaded, sim, 0.69, 0.39)
+            state.category = .Material
+            state.note = "Tighten chamfer bevel on crimson encoder"
+        }
+        if local == 45 {
+            state.pending_send = true
+        }
+    }
+}
+
+priv fn run_app(opts: CliOptions) -> u8 needs { bgpu.Gpu, std.Log, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if opts.show_help {
+        let help = "Blood Bay — GPU-Accelerated 3D Model, Animation & Simulation Review Bay\n\n"
+        help.push("Usage: blood-bay [options]\n")
+        help.push("  --dir DIR          Directory to watch for .glb/.obj/.png assets (default: examples/studio_assets)\n")
+        help.push("  --scene NAME       Initial scene: synth | gyro | turbine | sim\n")
+        help.push("  --mode MODE        Initial render mode: pbr | wireframe | normals | bounds\n")
+        help.push("  --lighting RIG     Studio lighting rig: octabox | photo | contrast | fill | noir\n")
+        help.push("  --exposure VAL     Exposure multiplier (default: 1.15)\n")
+        help.push("  --lights/--no-lights  Show or collapse left Studio Lighting Library drawer\n")
+        help.push("  --hdri-bg          Render 360-degree HDRI softbox dome backdrop\n")
+        help.push("  --frame N          Initial timeline frame (0..299)\n")
+        help.push("  --ref PATH.png     Reference image for PiP overlay\n")
+        help.push("  --pip / --no-pip   Show or hide Reference PiP overlay\n")
+        help.push("  --turntable        Enable studio camera turntable\n")
+        help.push("  --pin              Auto-pin surface point for defect review\n")
+        help.push("  --send-feedback    Write .blood-bay/feedback.json + snapshot PNG\n")
+        help.push("  --snap OUT.png     Render window-only headless 1280x720 screenshot and exit\n")
+        help.push("  --video-dir DIR    Render headless 60 FPS demo PNG sequence and exit\n")
+        help.push("  --frames N         Frame count for --video-dir (default: 900 = 15s @ 60 FPS)\n")
+        std.sys.Stdio.write_out(help) catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+
+    let .Some(main_slot) = ui.ExternalSlot.new(1u32) else { return 2 }
+    let .Some(pip_slot) = ui.ExternalSlot.new(2u32) else { return 2 }
+
+    let renderer = StudioRenderer.open(VP_W, VP_H, PIP_W, PIP_H) catch {
+        bgpu.Error { message, .. } => {
+            std.sys.Stdio.eprintln("bgpu init failed: $message")
+            return 2
+        }
+    }
+    defer renderer.close()
+
+    let watcher = DirWatcher.open(opts.dir)
+    let loaded: Vec<LoadedAssetEntry> = []
+    let tab_infos: Vec<AssetTabInfo> = []
+    for wa in mut watcher.assets {
+        let res_opt: Option<AssetScene> = match wa.format {
+            .Glb => (try { load_glb_file(wa.name.clone(), wa.path.clone())? }).ok()
+            .Obj => (try { load_obj_file(wa.name.clone(), wa.path.clone())? }).ok()
+            .Sim => .None
+        }
+        if res_opt is .Some(sc) {
+            let base = renderer.upload_asset(sc)
+            wa.sha256 = sc.sha256.clone()
+            tab_infos.push(AssetTabInfo {
+                name: sc.name.clone()
+                short_label: short_tab_name(sc.name, sc.format)
+                path: sc.path.clone()
+                format: sc.format
+                sha256: sc.sha256.clone()
+                verts: sc.vertex_count
+                tris: sc.triangle_count
+            })
+            loaded.push(LoadedAssetEntry { scene: move sc, mesh_base: base })
+        }
+    }
+
+    let sim = PhysicsSim.new_monolith_demo(300) catch {
+        err => {
+            std.sys.Stdio.eprintln("bbox3d init failed: ${world_error_name(err)}")
+            return 2
+        }
+    }
+
+    let ref_path = if !opts.ref_path.is_empty() {
+        opts.ref_path.clone()
+    } else if watcher.reference_image is .Some(rp) {
+        rp.clone()
+    } else {
+        ""
+    }
+    let ref_png = load_reference_png(ref_path)
+
+    let theme = hero.theme.Theme.skin(.Dark, .BloodRed)
+    let state = UiState {
+        palette: StudioPalette.dark_blood(theme)
+        main_slot
+        pip_slot
+        assets: move tab_infos
+        mode: opts.initial_mode
+        lighting: opts.initial_lighting
+        show_lights: opts.show_lights
+        hdri_bg: opts.hdri_bg
+        exposure: std.f32.clamp(opts.exposure, 0.45, 2.2)
+        turntable: opts.turntable
+        show_pip: opts.show_pip
+        frame: std.num.min(opts.initial_frame, 299u64)
+        watch_dir: opts.dir.clone()
+        backend_label: renderer.backend_label.clone()
+        sim_bodies: sim.bodies.len()
+    }
+    if !opts.note.is_empty() { state.note = opts.note.clone() }
+
+    if opts.initial_scene == "sim" || loaded.len() == 0 {
+        state.active_scene = .PhysicsSim
+    } else if opts.initial_scene == "turbine" {
+        state.active_scene = .Asset(find_asset_idx(loaded.view_of(), "turbine"))
+    } else if opts.initial_scene == "gyro" {
+        state.active_scene = .Asset(find_asset_idx(loaded.view_of(), "gyro"))
+    } else {
+        state.active_scene = .Asset(find_asset_idx(loaded.view_of(), "synth"))
+    }
+    apply_camera_preset(mut state, loaded.view_of(), sim)
+
+    let is_headless = !opts.snap_path.is_empty() || !opts.video_dir.is_empty()
+    let surf_mode: ui.SurfaceMode = if is_headless { .Headless { scale: .Scale1x } } else { .Standard {} }
+    let sh = ui.Window.open(WIN_W.to_f32(), WIN_H.to_f32(), "Blood Bay", .Dark, surf_mode)
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("Could not open Blood Bay native GPU window")
+        return 2
+    }
+    defer sh.close()
+    let scene = ui.Scene.open<Msg>(1024, WIN_W.to_f32(), WIN_H.to_f32())
+    defer scene.close()
+
+    if !opts.snap_path.is_empty() {
+        if state.active_scene == .PhysicsSim {
+            sim.ensure_frame(state.frame) catch {
+                err => {
+                    std.sys.Stdio.eprintln("bbox3d step failed: ${world_error_name(err)}")
+                    return 2
+                }
+            }
+            let snap = sim.frame_view(state.frame)
+            state.sim_awake = snap.awake_count
+            state.sim_contacts = snap.contact_count
+        }
+        if opts.auto_pin {
+            state.pin = pick_3d_pin(state, loaded.view_of(), sim, 0.69, 0.39)
+        }
+        // Warm GPU pipelines once so HUD telemetry reflects steady-state frame time.
+        let _ = render_and_upload(renderer, mut sh, mut state, loaded.view_of(), sim, ref_png) catch {
+            bgpu.Error { message, .. } => {
+                std.sys.Stdio.eprintln("warmup render failed: $message")
+                return 2
+            }
+        }
+        let vp_px = render_and_upload(renderer, mut sh, mut state, loaded.view_of(), sim, ref_png) catch {
+            bgpu.Error { message, .. } => {
+                std.sys.Stdio.eprintln("render failed: $message")
+                return 2
+            }
+        }
+        if opts.send_feedback {
+            dispatch_feedback(opts.feedback_base_dir, sh, mut state, loaded.view_of(), vp_px.view_of())
+        }
+        for _ in 0..2 {
+            scene.invalidate()
+            let kind = scene.step_host_with(state, mut sh) { st, mut v => draw_blood_bay(st, mut v) }
+            let _ = sh.present_offscreen(mut scene, kind, false)
+        }
+        save_window_png(sh, opts.snap_path) catch {
+            AssetError { message } => {
+                std.sys.Stdio.eprintln("failed to save PNG: $message")
+                return 2
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("I/O error saving PNG to ${opts.snap_path}")
+                return 2
+            }
+        }
+        return 0
+    }
+
+    if !opts.video_dir.is_empty() {
+        std.sys.Fs.make_dir_all(opts.video_dir) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("failed to create video directory ${opts.video_dir}")
+                return 2
+            }
+        }
+        let total = std.num.max(opts.video_frames, 1u64)
+        // Warm GPU pipelines before frame 0 so the entire capture starts at steady-state frame timing.
+        let _ = render_and_upload(renderer, mut sh, mut state, loaded.view_of(), sim, ref_png) catch {
+            bgpu.Error { message, .. } => {
+                std.sys.Stdio.eprintln("video warmup error: $message")
+                return 2
+            }
+        }
+        scene.invalidate()
+        let warm_kind = scene.step_host_with(state, mut sh) { st, mut v => draw_blood_bay(st, mut v) }
+        let _ = sh.present_offscreen(mut scene, warm_kind, false)
+
+        for fi in 0..total {
+            apply_video_choreography(fi, mut state, loaded.view_of(), mut sim) catch {
+                err => {
+                    std.sys.Stdio.eprintln("video choreography physics error at frame $fi: ${world_error_name(err)}")
+                    return 2
+                }
+            }
+            let vp_px = render_and_upload(renderer, mut sh, mut state, loaded.view_of(), sim, ref_png) catch {
+                bgpu.Error { message, .. } => {
+                    std.sys.Stdio.eprintln("video render error at frame $fi: $message")
+                    return 2
+                }
+            }
+            if state.pending_send {
+                state.pending_send = false
+                dispatch_feedback(opts.feedback_base_dir, sh, mut state, loaded.view_of(), vp_px.view_of())
+            }
+            scene.invalidate()
+            let kind = scene.step_host_with(state, mut sh) { st, mut v => draw_blood_bay(st, mut v) }
+            let _ = sh.present_offscreen(mut scene, kind, false)
+            let fname = "frame-"
+            fname.push_u64_pad_start(fi, 6, std.text.Char('0'))
+            fname.push(".png")
+            let out_p = std.path.join(opts.video_dir, fname)
+            save_window_png(sh, out_p) catch {
+                AssetError { message } => {
+                    std.sys.Stdio.eprintln("video frame save error: $message")
+                    return 2
+                }
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("video frame I/O error: $out_p")
+                    return 2
+                }
+            }
+        }
+        return 0
+    }
+
+    let events = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 32]
+    let last_step_ns = std.perf.now_ns()
+    let last_vp_px: Vec<u8> = []
+    while sh.is_open() {
+        let now_ns = std.perf.now_ns()
+
+        if state.playing && now_ns - last_step_ns >= 16_666_666u64 {
+            last_step_ns = now_ns
+            state.frame = (state.frame + 1) % state.max_frames
+            if state.turntable { state.camera.azimuth += 0.012 }
+            state.scene_dirty = true
+        } else if state.turntable && now_ns - last_step_ns >= 16_666_666u64 {
+            last_step_ns = now_ns
+            state.camera.azimuth += 0.012
+            state.scene_dirty = true
+        }
+
+        let active_path = match state.active_scene {
+            .Asset(idx) if idx < loaded.len() => loaded[idx].scene.path.clone()
+            _ => ""
+        }
+        if watcher.poll(active_path, now_ns) is .Some(_) {
+            state.pending_reload = true
+        }
+
+        if state.pending_reload {
+            state.pending_reload = false
+            reload_active_asset(mut renderer, mut state, mut loaded, mut watcher)
+        }
+        if state.pending_reset_sim {
+            state.pending_reset_sim = false
+            if (try { PhysicsSim.new_monolith_demo(300)? }).ok() is .Some(fresh_sim) {
+                sim = move fresh_sim
+                state.sim_bodies = sim.bodies.len()
+            }
+        }
+        if state.pending_frame_camera {
+            state.pending_frame_camera = false
+            apply_camera_preset(mut state, loaded.view_of(), sim)
+        }
+        if state.active_scene == .PhysicsSim {
+            sim.ensure_frame(state.frame) catch {
+                err => std.sys.Stdio.eprintln("bbox3d step warning: ${world_error_name(err)}")
+            }
+            let snap = sim.frame_view(state.frame)
+            state.sim_awake = snap.awake_count
+            state.sim_contacts = snap.contact_count
+        }
+        if state.pending_pin_uv is .Some((u, v)) {
+            state.pending_pin_uv = .None
+            state.pin = pick_3d_pin(state, loaded.view_of(), sim, u, v)
+        }
+        if state.pending_pin_center {
+            state.pending_pin_center = false
+            state.pin = pick_3d_pin(state, loaded.view_of(), sim, 0.55, 0.44)
+        }
+
+        if state.scene_dirty || last_vp_px.len() == 0 {
+            if (try { render_and_upload(renderer, mut sh, mut state, loaded.view_of(), sim, ref_png)? }).ok() is .Some(px) {
+                last_vp_px = move px
+            }
+            scene.invalidate()
+        }
+        if state.pending_send {
+            state.pending_send = false
+            dispatch_feedback(opts.feedback_base_dir, sh, mut state, loaded.view_of(), last_vp_px.view_of())
+            scene.invalidate()
+        }
+
+        let kind = scene.step_host_with(state, mut sh) { st, mut v => draw_blood_bay(st, mut v) }
+        if !(kind is .Idle) || sh.has_pending_submit() {
+            let _ = sh.present(mut scene, kind, state.playing || state.turntable)
+        }
+        let wait_ms: u64 = if state.playing || state.turntable { 8u64 } else { 40u64 }
+        if !sh.poll_inputs_with(
+            wait_ms, mut events, mut scene, mut state, ui.OutlineText {},
+            { st, mut v => draw_blood_bay(st, mut v) },
+            { mut st, move msg, move cmds => {
+                let c = move cmds
+                update_blood_bay(mut st, move msg, mut c)
+                move c
+            } },
+        ) {
+            break
+        }
+    }
+    0
+}
+
+/// Blood Bay entry point.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    provide { std.Unsafe } {
+        provide { bgpu.Gpu, std.Log.Null, ui.WindowHost } {
+            let opts = parse_cli(std.os.args().view_of())
+            run_app(opts)
+        }
+    }
+}

@@ -1,4 +1,5 @@
 .blood/
+.blood-bay/
 target/
 out/
 dist/
@@ -9,3 +10,4 @@ dist/
 *.tmp
 .env
 .known-identifiers
+!examples/**/*.obj

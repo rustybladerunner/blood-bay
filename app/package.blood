@@ -1,0 +1,22 @@
+/// Blood Bay: native GPU-accelerated 3D model, animation, and simulation agent review bay.
+Package {
+    name: "blood_bay"
+    version: "0.1.0"
+    entry: "blood_bay.main"
+    src: "."
+    deps: [
+        Dep { name: "bgpu", allow_ffi: true, caps: [.Env] }
+        Dep { name: "bgpu_types", caps: [.Env] }
+        Dep { name: "bbox3d", source: .Git { url: "https://github.com/Joseluk/bbox3d.git", tag: "v0.2.2", path: "pkg/bbox3d" }, caps: [.Scheduler] }
+        Dep { name: "hero.core", source: .Git { url: "https://github.com/Porabuild/BloodHeroUI.git", tag: "v0.1.2", path: "packages/core" } }
+        Dep { name: "hero.theme", source: .Git { url: "https://github.com/Porabuild/BloodHeroUI.git", tag: "v0.1.2", path: "packages/theme" } }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "color", source: .Blood }
+    ]
+    caps: [.Env, .Fs, .Clock, .Stdio, .Scheduler]
+    test_caps: [.Env, .Fs, .Clock, .Stdio, .Scheduler]
+    ffi: Ffi {}
+}

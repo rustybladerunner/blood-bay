@@ -1,0 +1,365 @@
+/// Dark-studio technical-art UI primitives built over `hero.core`, `hero.theme` (BloodHeroUI v0.1.2),
+/// Blood's native `pkg/ui`, and `motion` springs.
+namespace blood_bay
+
+/// Convert a `hero.core.RgbaColor` into `ui.Color`.
+pub fn ui_ink(c: hero.core.RgbaColor) -> ui.Color {
+    ui.Color { r: c.r, g: c.g, b: c.b, a: c.a }
+}
+
+/// Convert an sRGB 8-bit triple + alpha into linear `ui.Color`.
+pub fn srgb_ink(r: u8, g: u8, b: u8, a: f32 = 1.0) -> ui.Color {
+    ui.Color.srgb(r, g, b, a)
+}
+
+/// Dark-studio color palette anchored to `hero.theme.Theme.skin(.Dark, .BloodRed)`.
+@derive(Copy)
+pub struct StudioPalette {
+    pub bg: ui.Color
+    pub chrome: ui.Color
+    pub panel: ui.Color
+    pub card: ui.Color
+    pub card_alt: ui.Color
+    pub border: ui.Color
+    pub border_hi: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub subtle: ui.Color
+    pub accent: ui.Color
+    pub accent_hover: ui.Color
+    pub accent_soft: ui.Color
+    pub accent_fg: ui.Color
+    pub success: ui.Color
+    pub success_soft: ui.Color
+    pub warning: ui.Color
+}
+
+pub fn StudioPalette.dark_blood(t: hero.theme.Theme) -> StudioPalette {
+    StudioPalette {
+        bg: srgb_ink(11, 13, 18)
+        chrome: srgb_ink(15, 18, 25)
+        panel: srgb_ink(17, 20, 28)
+        card: srgb_ink(23, 27, 37)
+        card_alt: srgb_ink(30, 35, 48)
+        border: srgb_ink(38, 45, 60)
+        border_hi: srgb_ink(58, 68, 88)
+        text: srgb_ink(242, 245, 250)
+        muted: srgb_ink(154, 165, 184)
+        subtle: srgb_ink(108, 118, 138)
+        accent: ui_ink(t.accent)
+        accent_hover: ui_ink(t.hover(.Accent))
+        accent_soft: srgb_ink(56, 17, 30)
+        accent_fg: srgb_ink(255, 255, 255)
+        success: srgb_ink(74, 222, 128)
+        success_soft: srgb_ink(14, 38, 28)
+        warning: srgb_ink(245, 158, 11)
+    }
+}
+
+priv fn icon_coord(data: str, i: u64, scale: f32) -> f32 {
+    let n = (data.byte(i).to_u32() - 48) * 64 + (data.byte(i + 1).to_u32() - 48)
+    (n.to_f32() * (1.0 / 128.0) - 4.0) * scale
+}
+
+priv fn icon_pt(data: str, i: u64, scale: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(icon_coord(data, i, scale), icon_coord(data, i + 2, scale))
+}
+
+priv fn emit_lucide_path(mut ctx: ui.canvas.Ctx, stream: str, scale: f32, stroke: ui.canvas.StrokeStyle) {
+    let i: u64 = 0
+    while i < stream.len() {
+        let op = stream.byte(i)
+        i += 1
+        let p = icon_pt(stream, i, scale)
+        i += 4
+        if op == 'O' {
+            ctx.arc(p, icon_coord(stream, i, scale), 0.0, std.f32.TAU, stroke)
+            i += 2
+        } else {
+            let b = icon_pt(stream, i, scale)
+            i += 4
+            if op == 'L' {
+                ctx.line(p, b, stroke)
+            } else {
+                let c = icon_pt(stream, i, scale)
+                i += 4
+                if op == 'Q' {
+                    ctx.quad_bezier(p, b, c, stroke)
+                } else {
+                    ctx.cubic_bezier(p, b, c, icon_pt(stream, i, scale), stroke)
+                    i += 4
+                }
+            }
+        }
+    }
+}
+
+priv fn paint_lucide_icon(mut ctx: ui.canvas.Ctx, name: hero.theme.IconName, size: f32, tint: ui.Color) {
+    let scale = size / 24.0
+    let stroke = ui.canvas.StrokeStyle { width: 1.9 * scale, ink: tint, caps: ui.CAP_ROUND }
+    name.with_path { stream => emit_lucide_path(mut ctx, stream, scale, stroke) }
+}
+
+/// Emit a crisp vector Lucide glyph directly from `hero.theme.IconName` without textures or SVG parsing.
+pub fn studio_icon<Msg>(mut v: ui.View<Msg>, key: str, name: hero.theme.IconName, size: f32, tint: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut ctx =>
+        paint_lucide_icon(mut ctx, name, size, tint)
+    }
+}
+
+pub fn font_ui(size_pt: f32, face: u8, tabular: bool = false) -> ui.Font {
+    ui.Font { size_pt, face, explicit_face: true, tabular_digits: tabular }
+}
+
+/// Crisp section header caption (uppercase technical-art studio label).
+pub fn section_label<Msg>(mut v: ui.View<Msg>, key: str, text: str, p: StudioPalette) {
+    let st = v.style(ui.Style {
+        color: .Some(p.subtle)
+        font: ui.Font { size_pt: 10.5, face: ui.FACE_SEMIBOLD, explicit_face: true, letter_spacing: 0.7 }
+    })
+    v.text(key, text, st)
+}
+
+/// Visual tone for a compact studio pill button.
+@derive(Copy, Eq)
+pub enum PillTone { Neutral, Active, Primary }
+
+/// Compact pill button with optional vector icon and semantic studio tone.
+pub fn studio_pill<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    icon: Option<hero.theme.IconName>,
+    tone: PillTone,
+    height: f32,
+    p: StudioPalette,
+    move msg: Msg,
+) {
+    let bg = match tone { .Primary => p.accent, .Active => p.accent_soft, .Neutral => p.card }
+    let hover = match tone { .Primary => p.accent_hover, .Active => srgb_ink(78, 22, 40), .Neutral => p.card_alt }
+    let fg = match tone { .Primary => p.accent_fg, .Active => p.text, .Neutral => p.muted }
+    let border = match tone { .Primary | .Active => p.accent, .Neutral => p.border }
+    let left_pad: f32 = if icon.is_some() { 26.0 } else { 10.0 }
+    let st = ui.Style {
+        font: font_ui(11.5, if tone == .Neutral { ui.FACE_MEDIUM } else { ui.FACE_SEMIBOLD })
+        color: .Some(fg)
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(hover)
+        border: .Some(border)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets { left: left_pad, right: 10.0, top: 0.0, bottom: 0.0 }
+        text_trim: .Cap
+        text_align: .Some(.Center)
+        transition: .Curve(motion.SNAP.enter)
+    }
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed(height) }) { mut v =>
+        v.button_box("btn", label, .Hug, .Fixed(height), v.style(st), move msg)
+        if icon is .Some(ic) {
+            v.row("ic_row", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets { left: 8.0 } }) { mut v =>
+                v.decorative()
+                studio_icon(mut v, "ic", ic, 13.0, fg)
+            }
+        }
+    }
+}
+
+/// Full-width primary studio action CTA button (used for "Send to Agent").
+pub fn studio_cta<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    icon: hero.theme.IconName,
+    p: StudioPalette,
+    move msg: Msg,
+) {
+    let st = ui.Style {
+        font: font_ui(12.5, ui.FACE_SEMIBOLD)
+        color: .Some(p.accent_fg)
+        bg: .Some(p.accent)
+        hover_bg: .Some(p.accent_hover)
+        pressed_bg: .Some(p.accent_hover)
+        border: .Some(srgb_ink(255, 110, 138, 0.35))
+        border_w: 1.0
+        radius: 7.0
+        pad: ui.Insets { left: 32.0, right: 14.0, top: 0.0, bottom: 0.0 }
+        text_trim: .Cap
+        text_align: .Some(.Center)
+        shadow_alpha: 0.28
+        shadow_blur: 10.0
+        shadow_dy: 2.0
+        transition: .Curve(motion.SNAP.enter)
+    }
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed(36.0) }) { mut v =>
+        v.button_box("btn", label, .Fill, .Fixed(36.0), v.style(st), move msg)
+        v.row("ic_row", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, pad: ui.Insets { left: 14.0 } }) { mut v =>
+            v.decorative()
+            studio_icon(mut v, "ic", icon, 15.0, p.accent_fg)
+        }
+    }
+}
+
+/// Square compact icon button for timeline transport (`Reset`, `Step -`, `Play/Pause`, `Step +`).
+pub fn studio_icon_btn<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    icon: hero.theme.IconName,
+    primary: bool,
+    size: f32,
+    p: StudioPalette,
+    move msg: Msg,
+) {
+    let bg = if primary { p.accent } else { p.card }
+    let hover = if primary { p.accent_hover } else { p.card_alt }
+    let fg = if primary { p.accent_fg } else { p.text }
+    let border = if primary { p.accent } else { p.border }
+    let st = ui.Style {
+        color: .Some(ui.Color.clear())
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(hover)
+        border: .Some(border)
+        border_w: 1.0
+        radius: 6.0
+        transition: .Curve(motion.SNAP.enter)
+    }
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        v.button_box("btn", label, .Fixed(size), .Fixed(size), v.style(st), move msg)
+        v.row("ic_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            studio_icon(mut v, "ic", icon, 14.0, fg)
+        }
+    }
+}
+
+/// Non-interactive floating telemetry badge overlaid on the 3D viewport.
+pub fn hud_badge<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    text: str,
+    dot_color: Option<ui.Color>,
+    p: StudioPalette,
+) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(srgb_ink(12, 15, 22, 0.84))
+        border: .Some(srgb_ink(54, 64, 84, 0.72))
+        border_w: 1.0
+        radius: 6.0
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: font_ui(11.0, ui.FACE_MEDIUM, true)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(26.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: box_st }) { mut v =>
+        if dot_color is .Some(dc) {
+            let d_st = v.style(ui.Style { bg: .Some(dc), radius: 3.5 })
+            v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: d_st })
+        }
+        v.text("txt", text, txt_st)
+    }
+}
+
+/// Compact horizontal numeric slider for Rotate / Exposure controls inside the floating pill bar.
+pub fn mini_slider<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: f32,
+    min_v: f32,
+    max_v: f32,
+    width: f32,
+    p: StudioPalette,
+    send: (f32) -> Msg,
+) {
+    let span = std.f32.max(max_v - min_v, 0.001)
+    let ratio = std.f32.clamp((value - min_v) / span, 0.0, 1.0)
+    let thumb_w: f32 = 10.0
+    let travel = std.f32.max(1.0, width - thumb_w)
+    let tx = ratio * travel
+
+    let lbl_st = v.style(ui.Style { color: .Some(p.muted), font: font_ui(10.5, ui.FACE_MEDIUM) })
+    let hit_st = v.style(ui.Style { color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear()) })
+    let track_st = v.style(ui.Style { bg: .Some(srgb_ink(32, 38, 52)), radius: 2.5 })
+    let fill_st = v.style(ui.Style { bg: .Some(p.accent), radius: 2.5 })
+    let thumb_st = v.style(ui.Style { bg: .Some(srgb_ink(248, 250, 255)), border: .Some(p.accent), border_w: 1.5, radius: 5.0 })
+
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(26.0), gap: 6.0, align: .Center }) { mut v =>
+        v.text("lbl", label, lbl_st)
+        v.stack("sld", ui.Box { w: .Fixed(width), h: .Fixed(22.0) }) { mut v =>
+            let nudge = min_v + std.f32.rem_euclid(value - min_v + span * 0.1, span)
+            v.button_box("act", label, .Fill, .Fill, hit_st, send(nudge))
+            v.on_drag { ev =>
+                if ev.kind == .Cancel { return .None }
+                let u = std.f32.clamp((ev.x - ev.rect.x - thumb_w * 0.5) / std.f32.max(1.0, ev.rect.w - thumb_w), 0.0, 1.0)
+                .Some(send(min_v + u * span))
+            }
+            v.row("rail", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                v.decorative()
+                v.row("tr", ui.Box { w: .Fill, h: .Fixed(5.0), style: track_st }) { mut v =>
+                    v.rect("fl", ui.Box { w: .Fixed(tx + thumb_w * 0.5), h: .Fill, style: fill_st })
+                }
+            }
+            v.row("hdl", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                v.decorative()
+                v.spacer("off", .Fixed(tx), .Hug)
+                v.rect("th", ui.Box { w: .Fixed(thumb_w), h: .Fixed(12.0), style: thumb_st })
+            }
+        }
+    }
+}
+
+/// Studio timeline frame scrubber with dark track, crimson fill, and smooth drag handling.
+pub fn studio_scrubber<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    frame: u64,
+    max_frames: u64,
+    width: f32,
+    p: StudioPalette,
+    send: (u64) -> Msg,
+) {
+    let denom = if max_frames > 1 { (max_frames - 1).to_f32() } else { 1.0 }
+    let ratio = std.f32.clamp(frame.to_f32() / denom, 0.0, 1.0)
+    let track_w = std.f32.max(120.0, width)
+    let thumb_w: f32 = 12.0
+    let travel = std.f32.max(1.0, track_w - thumb_w)
+    let thumb_x = ratio * travel
+
+    let hit_st = v.style(ui.Style { color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear()) })
+    let track_st = v.style(ui.Style { bg: .Some(srgb_ink(26, 31, 44)), border: .Some(p.border), border_w: 1.0, radius: 4.0 })
+    let fill_st = v.style(ui.Style { bg: .Some(p.accent), radius: 3.0 })
+    let thumb_st = v.style(ui.Style {
+        bg: .Some(srgb_ink(250, 250, 255))
+        border: .Some(p.accent)
+        border_w: 2.0
+        radius: 6.0
+        shadow_alpha: 0.35
+        shadow_blur: 6.0
+        shadow_dy: 1.0
+    })
+
+    v.stack(key, ui.Box { w: .Fixed(track_w), h: .Fixed(28.0) }) { mut v =>
+        let next_f = if frame + 1 < max_frames { frame + 1 } else { 0 }
+        v.button_box("action", "Scrub timeline", .Fill, .Fill, hit_st, send(next_f))
+        v.on_drag { ev =>
+            if ev.kind == .Cancel { return .None }
+            let u = std.f32.clamp((ev.x - ev.rect.x - thumb_w * 0.5) / std.f32.max(1.0, ev.rect.w - thumb_w), 0.0, 1.0)
+            let picked = std.f32.round(u * denom).to_u64()
+            let clamped = std.num.min(picked, max_frames - 1)
+            if clamped == frame { .None } else { .Some(send(clamped)) }
+        }
+        v.row("rail", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            v.row("track", ui.Box { w: .Fill, h: .Fixed(8.0), style: track_st }) { mut v =>
+                v.rect("fill", ui.Box { w: .Fixed(thumb_x + thumb_w * 0.5), h: .Fill, style: fill_st })
+            }
+        }
+        v.row("handle", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            v.spacer("off", .Fixed(thumb_x), .Hug)
+            v.rect("thumb", ui.Box { w: .Fixed(thumb_w), h: .Fixed(18.0), style: thumb_st })
+        }
+    }
+}
