@@ -1,0 +1,244 @@
+/// Pure-Blood binary glTF 2.0 (`.glb`) exporter for assembled Blood Bay scenes.
+/// Writes valid 4-byte aligned JSON + BIN chunks with named nodes, world TRS transforms,
+/// smooth vertex normals, and PBR metallic-roughness + emissive materials compatible with
+/// Blender, Unreal Engine, Blood Engine, and Blood Bay's own `.glb` loader.
+namespace blood_bay
+
+/// One named mesh node ready for binary glTF 2.0 export.
+pub struct GlbExportPart {
+    pub name: str
+    pub translation: Vec3
+    pub rotation: Quat
+    pub scale: Vec3
+    pub material: PbrMaterial
+    pub vertices: Vec<Vertex>
+}
+
+@derive(Copy)
+priv struct ExportAccMeta {
+    pos_bv: u64
+    nrm_bv: u64
+    pos_acc: u64
+    nrm_acc: u64
+    v_count: u64
+    bmin: Vec3
+    bmax: Vec3
+}
+
+priv fn push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_le(v.to_bits())
+}
+
+/// Encode `parts` into a standalone binary glTF 2.0 (`.glb`) byte buffer.
+pub fn encode_glb_bytes(parts: [GlbExportPart]) -> Vec<u8> fails { AssetError } {
+    if parts.len() == 0 {
+        fail AssetError { message: "cannot export empty scene to GLB" }
+    }
+    let bin = std.bytes.Bytes.new()
+    let metas: Vec<ExportAccMeta> = []
+    let bv_offsets: Vec<u64> = []
+    let bv_lengths: Vec<u64> = []
+
+    for i in 0..parts.len() {
+        let p = parts[i]
+        let vc = p.vertices.len()
+        if vc == 0 {
+            fail AssetError { message: "part '${p.name}' has 0 vertices" }
+        }
+        // Align BIN stream to 4 bytes
+        while bin.len() % 4 != 0 { bin.push_byte(0u8) }
+        let pos_off = bin.len()
+        let bmin = vec3(1_000_000.0, 1_000_000.0, 1_000_000.0)
+        let bmax = vec3(-1_000_000.0, -1_000_000.0, -1_000_000.0)
+        for v in p.vertices {
+            push_f32_le(mut bin, v.px)
+            push_f32_le(mut bin, v.py)
+            push_f32_le(mut bin, v.pz)
+            bmin = bmin.min_comp(vec3(v.px, v.py, v.pz))
+            bmax = bmax.max_comp(vec3(v.px, v.py, v.pz))
+        }
+        let pos_len = bin.len() - pos_off
+        let pos_bv = bv_offsets.len()
+        bv_offsets.push(pos_off)
+        bv_lengths.push(pos_len)
+
+        let nrm_off = bin.len()
+        for v in p.vertices {
+            let n = vec3(v.nx, v.ny, v.nz).normalize()
+            push_f32_le(mut bin, n.x)
+            push_f32_le(mut bin, n.y)
+            push_f32_le(mut bin, n.z)
+        }
+        let nrm_len = bin.len() - nrm_off
+        let nrm_bv = bv_offsets.len()
+        bv_offsets.push(nrm_off)
+        bv_lengths.push(nrm_len)
+
+        metas.push(ExportAccMeta {
+            pos_bv
+            nrm_bv
+            pos_acc: pos_bv
+            nrm_acc: nrm_bv
+            v_count: vc
+            bmin
+            bmax
+        })
+    }
+    while bin.len() % 4 != 0 { bin.push_byte(0u8) }
+
+    // Build glTF 2.0 JSON chunk via std.json.Writer
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_object("asset") { mut w =>
+        w.field_str("version", "2.0")
+        w.field_str("generator", "Blood Bay v0.2")
+    }
+    w.field_u64("scene", 0u64)
+    w.field_array("scenes") { mut w =>
+        w.object { mut w =>
+            w.field_str("name", "BloodBayAssembly")
+            w.field_array("nodes") { mut w =>
+                for i in 0..parts.len() { w.u64(i) }
+            }
+        }
+    }
+    w.field_array("nodes") { mut w =>
+        for i in 0..parts.len() {
+            let p = parts[i]
+            let q = p.rotation.normalize()
+            w.object { mut w =>
+                w.field_str("name", p.name)
+                w.field_u64("mesh", i)
+                w.field_array("translation") { mut w =>
+                    w.f32(p.translation.x)
+                    w.f32(p.translation.y)
+                    w.f32(p.translation.z)
+                }
+                w.field_array("rotation") { mut w =>
+                    w.f32(q.x)
+                    w.f32(q.y)
+                    w.f32(q.z)
+                    w.f32(q.w)
+                }
+                w.field_array("scale") { mut w =>
+                    w.f32(p.scale.x)
+                    w.f32(p.scale.y)
+                    w.f32(p.scale.z)
+                }
+            }
+        }
+    }
+    w.field_array("materials") { mut w =>
+        for i in 0..parts.len() {
+            let m = parts[i].material
+            w.object { mut w =>
+                w.field_str("name", "${parts[i].name}_mat")
+                w.field_object("pbrMetallicRoughness") { mut w =>
+                    w.field_array("baseColorFactor") { mut w =>
+                        w.f32(m.r)
+                        w.f32(m.g)
+                        w.f32(m.b)
+                        w.f32(m.a)
+                    }
+                    w.field_f32("metallicFactor", m.metallic)
+                    w.field_f32("roughnessFactor", m.roughness)
+                }
+                if m.er > 0.001 || m.eg > 0.001 || m.eb > 0.001 {
+                    w.field_array("emissiveFactor") { mut w =>
+                        w.f32(std.f32.clamp(m.er, 0.0, 1.0))
+                        w.f32(std.f32.clamp(m.eg, 0.0, 1.0))
+                        w.f32(std.f32.clamp(m.eb, 0.0, 1.0))
+                    }
+                }
+            }
+        }
+    }
+    w.field_array("meshes") { mut w =>
+        for i in 0..parts.len() {
+            let meta = metas[i]
+            w.object { mut w =>
+                w.field_str("name", parts[i].name)
+                w.field_array("primitives") { mut w =>
+                    w.object { mut w =>
+                        w.field_object("attributes") { mut w =>
+                            w.field_u64("POSITION", meta.pos_acc)
+                            w.field_u64("NORMAL", meta.nrm_acc)
+                        }
+                        w.field_u64("material", i)
+                        w.field_u64("mode", 4u64)
+                    }
+                }
+            }
+        }
+    }
+    w.field_array("buffers") { mut w =>
+        w.object { mut w =>
+            w.field_u64("byteLength", bin.len())
+        }
+    }
+    w.field_array("bufferViews") { mut w =>
+        for i in 0..bv_offsets.len() {
+            w.object { mut w =>
+                w.field_u64("buffer", 0u64)
+                w.field_u64("byteOffset", bv_offsets[i])
+                w.field_u64("byteLength", bv_lengths[i])
+                w.field_u64("target", 34962u64)
+            }
+        }
+    }
+    w.field_array("accessors") { mut w =>
+        for i in 0..metas.len() {
+            let meta = metas[i]
+            w.object { mut w =>
+                w.field_u64("bufferView", meta.pos_bv)
+                w.field_u64("componentType", 5126u64)
+                w.field_u64("count", meta.v_count)
+                w.field_str("type", "VEC3")
+                w.field_array("min") { mut w =>
+                    w.f32(meta.bmin.x)
+                    w.f32(meta.bmin.y)
+                    w.f32(meta.bmin.z)
+                }
+                w.field_array("max") { mut w =>
+                    w.f32(meta.bmax.x)
+                    w.f32(meta.bmax.y)
+                    w.f32(meta.bmax.z)
+                }
+            }
+            w.object { mut w =>
+                w.field_u64("bufferView", meta.nrm_bv)
+                w.field_u64("componentType", 5126u64)
+                w.field_u64("count", meta.v_count)
+                w.field_str("type", "VEC3")
+            }
+        }
+    }
+    w.end_object()
+
+    let json_bytes = w.finish_bytes()
+    while json_bytes.len() % 4 != 0 { json_bytes.push_byte(0x20u8) }
+
+    let total_len: u32 = 12u32 + 8u32 + json_bytes.len().to_u32() + 8u32 + bin.len().to_u32()
+    let out = std.bytes.Bytes.with_capacity(total_len.to_u64())
+    out.push_u32_le(0x46546C67u32) // "glTF"
+    out.push_u32_le(2u32)          // version 2
+    out.push_u32_le(total_len)
+    out.push_u32_le(json_bytes.len().to_u32())
+    out.push_u32_le(0x4E4F534Au32) // "JSON"
+    out.push_bytes(json_bytes.view_of())
+    out.push_u32_le(bin.len().to_u32())
+    out.push_u32_le(0x004E4942u32) // "BIN\0"
+    out.push_bytes(bin.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Write `parts` atomically as a standalone `.glb` binary file and return total bytes written.
+pub fn write_glb_file(out_path: str, parts: [GlbExportPart]) -> u64 needs { std.sys.Fs } fails { AssetError, std.sys.IoError } {
+    if (try std.path.parent(out_path)).ok() is .Some(par) {
+        if !par.is_empty() { std.sys.Fs.make_dir_all(par)? }
+    }
+    let bytes = encode_glb_bytes(parts)?
+    let n = bytes.len()
+    std.sys.Fs.write_atomic(out_path, bytes.view_of())?
+    n
+}

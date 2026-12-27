@@ -4,7 +4,7 @@
 /// emissive glow, anti-aliased metric floor grid, barycentric Wireframe, Normals, Bounds & 3D Pin.
 namespace blood_bay
 
-priv const MAX_DRAW_OBJECTS: u64 = 96
+priv const MAX_DRAW_OBJECTS: u64 = 256
 priv const GLOBALS_BYTES: u64 = 272
 priv const OBJECT_BYTES: u64 = 112
 priv const SHADOW_MAP_SIZE: u32 = 2048
@@ -104,6 +104,9 @@ pub linear struct StudioRenderer {
     priv meshes: Vec<GpuMeshHandle>
     pub chamfer_box_mesh: u64
     pub sphere_mesh: u64
+    pub cylinder_mesh: u64
+    pub ramp_mesh: u64
+    pub panel_mesh: u64
     pub asset_mesh_base: u64
 }
 
@@ -330,9 +333,18 @@ pub fn StudioRenderer.open(main_w: u32, main_h: u32, pip_w: u32, pip_h: u32) -> 
     let box_buf = device.create_buffer_init(label: "sim_chamfer_box", contents: bgpu.bytes_of(box_verts), usage: bgpu_types.BufferUsages.VERTEX)
     let sph_verts = build_smooth_sphere(20, 32)
     let sph_buf = device.create_buffer_init(label: "sim_sphere", contents: bgpu.bytes_of(sph_verts), usage: bgpu_types.BufferUsages.VERTEX)
+    let cyl_verts = build_beveled_cylinder(28, 0.08)
+    let cyl_buf = device.create_buffer_init(label: "sim_cylinder", contents: bgpu.bytes_of(cyl_verts), usage: bgpu_types.BufferUsages.VERTEX)
+    let ramp_verts = build_beveled_ramp()
+    let ramp_buf = device.create_buffer_init(label: "sim_ramp", contents: bgpu.bytes_of(ramp_verts), usage: bgpu_types.BufferUsages.VERTEX)
+    let panel_verts = build_beveled_panel()
+    let panel_buf = device.create_buffer_init(label: "sim_panel", contents: bgpu.bytes_of(panel_verts), usage: bgpu_types.BufferUsages.VERTEX)
     let meshes: Vec<GpuMeshHandle> = [
         GpuMeshHandle { vertex_buf: box_buf, vertex_count: box_verts.len() },
         GpuMeshHandle { vertex_buf: sph_buf, vertex_count: sph_verts.len() },
+        GpuMeshHandle { vertex_buf: cyl_buf, vertex_count: cyl_verts.len() },
+        GpuMeshHandle { vertex_buf: ramp_buf, vertex_count: ramp_verts.len() },
+        GpuMeshHandle { vertex_buf: panel_buf, vertex_count: panel_verts.len() },
     ]
 
     StudioRenderer {
@@ -361,7 +373,10 @@ pub fn StudioRenderer.open(main_w: u32, main_h: u32, pip_w: u32, pip_h: u32) -> 
         meshes: move meshes
         chamfer_box_mesh: 0
         sphere_mesh: 1
-        asset_mesh_base: 2
+        cylinder_mesh: 2
+        ramp_mesh: 3
+        panel_mesh: 4
+        asset_mesh_base: 5
     }
 }
 
@@ -385,6 +400,20 @@ pub fn StudioRenderer.upload_asset(mut r: StudioRenderer, scene: AssetScene) -> 
         r.meshes.push(GpuMeshHandle { vertex_buf: vb, vertex_count: sub.vertices.len() })
     }
     base
+}
+
+/// Upload an arbitrary vertex list into a GPU vertex buffer and return its mesh handle index.
+pub fn StudioRenderer.upload_vertices(mut r: StudioRenderer, label: str, verts: [Vertex]) -> u64 needs { bgpu.Gpu, std.Log } {
+    let idx = r.meshes.len()
+    let copy_v: Vec<Vertex> = Vec.with_capacity(verts.len())
+    for v in verts { copy_v.push(v) }
+    let vb = r.device.create_buffer_init(
+        label: label.clone(),
+        contents: bgpu.bytes_of(copy_v),
+        usage: bgpu_types.BufferUsages.VERTEX,
+    )
+    r.meshes.push(GpuMeshHandle { vertex_buf: vb, vertex_count: copy_v.len() })
+    idx
 }
 
 priv fn key_light_for_rig(rig: StudioLighting) -> Vec3 {

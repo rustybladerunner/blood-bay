@@ -25,10 +25,11 @@ pub struct CliOptions {
     pub video_dir: str = ""
     pub video_frames: u64 = 900
     pub feedback_base_dir: str = "."
+    pub run_mcp: bool = false
     pub show_help: bool = false
 }
 
-priv fn parse_mode_str(s: str) -> RenderMode {
+pub fn parse_mode_str(s: str) -> RenderMode {
     match s {
         "wireframe" | "wire" => .Wireframe
         "normals" | "normal" => .Normals
@@ -37,7 +38,7 @@ priv fn parse_mode_str(s: str) -> RenderMode {
     }
 }
 
-priv fn parse_lighting_str(s: str) -> StudioLighting {
+pub fn parse_lighting_str(s: str) -> StudioLighting {
     match s {
         "photo" | "photography" => .PhotographyStudio
         "contrast" | "contrasting" => .ContrastingLights
@@ -47,7 +48,7 @@ priv fn parse_lighting_str(s: str) -> StudioLighting {
     }
 }
 
-priv fn parse_theme_str(s: str) -> StageTheme {
+pub fn parse_theme_str(s: str) -> StageTheme {
     match s {
         "light" | "alabaster" => .Alabaster
         _ => .Obsidian
@@ -116,6 +117,8 @@ pub fn parse_cli(args: [str]) -> CliOptions {
             opts.auto_pin = true
         } else if a == "--send-feedback" {
             opts.send_feedback = true
+        } else if a == "--mcp" {
+            opts.run_mcp = true
         }
         i += 1
     }
@@ -195,6 +198,9 @@ priv fn build_scene_draws(
     }
 
     if state.pin.active {
+        if state.pin.part_bounds.is_valid() {
+            push_aabb_lines(mut lines, state.pin.part_bounds, 0.863, 0.122, 0.227, 0.95)
+        }
         push_pin_gizmo(mut lines, state.pin.world_pos, state.pin.surface_normal)
     }
 
@@ -208,7 +214,7 @@ priv fn active_camera_bounds(state: UiState, loaded: [LoadedAssetEntry], sim: Ph
     }
 }
 
-priv fn world_error_name(e: bbox3d.WorldError) -> str {
+pub fn world_error_name(e: bbox3d.WorldError) -> str {
     match e {
         .StaleId => "stale body/shape id"
         .InvalidInput => "invalid physics input"
@@ -253,12 +259,30 @@ priv fn pick_3d_pin(state: UiState, loaded: [LoadedAssetEntry], sim: PhysicsSim,
     let aspect = VP_W.to_f32() / VP_H.to_f32()
     let ray = state.camera.ray_from_uv(u, v, aspect)
     let time_s = state.frame.to_f32() / 60.0
-    let hit_opt: Option<RayHit> = match state.active_scene {
-        .PhysicsSim => sim.raycast(ray, state.frame)
-        .Asset(idx) => if idx < loaded.len() { loaded[idx].scene.raycast(ray, time_s) } else { .None }
+    let named_opt: Option<NamedRayHit> = match state.active_scene {
+        .PhysicsSim => sim.raycast_named(ray, state.frame)
+        .Asset(idx) => if idx < loaded.len() { loaded[idx].scene.raycast_named(ray, time_s) } else { .None }
     }
-    let hit = hit_opt ?? (ray_intersect_ground(ray) ?? RayHit { t: 1.0, point: state.camera.target, normal: vec3(0.0, 1.0, 0.0) })
+    if named_opt is .Some(nh) {
+        return DefectPin {
+            active: true
+            part_id: nh.part_id
+            part_bounds: nh.part_bounds
+            world_pos: nh.hit.point
+            surface_normal: nh.hit.normal
+            screen_u: u
+            screen_v: v
+        }
+    }
+    let hit = ray_intersect_ground(ray) ?? RayHit { t: 1.0, point: state.camera.target, normal: vec3(0.0, 1.0, 0.0) }
     DefectPin { active: true, world_pos: hit.point, surface_normal: hit.normal, screen_u: u, screen_v: v }
+}
+
+priv fn apply_picked_pin(mut state: UiState, move pin: DefectPin) {
+    if !pin.part_id.is_empty() && !state.note_user_edited {
+        state.note = "[${pin.part_id}] Refine bevel and shading"
+    }
+    state.pin = move pin
 }
 
 priv fn swizzle_bgra_to_rgba(mut pixels: [u8]) {
@@ -577,11 +601,16 @@ priv fn run_app(opts: CliOptions) -> u8 needs { bgpu.Gpu, std.Log, ui.WindowHost
         help.push("  --turntable        Enable studio camera turntable\n")
         help.push("  --pin              Auto-pin surface point for defect review\n")
         help.push("  --send-feedback    Write .blood-bay/feedback.json + snapshot PNG\n")
+        help.push("  --mcp              Run embedded MCP / JSON-RPC 2.0 stdio physics & assembly server\n")
         help.push("  --snap OUT.png     Render window-only headless 1280x720 screenshot and exit\n")
         help.push("  --video-dir DIR    Render headless 60 FPS demo PNG sequence and exit\n")
         help.push("  --frames N         Frame count for --video-dir (default: 900 = 15s @ 60 FPS)\n")
         std.sys.Stdio.write_out(help) catch { std.sys.IoError { .. } => return 1 }
         return 0
+    }
+
+    if opts.run_mcp {
+        return run_mcp_server()
     }
 
     let .Some(main_slot) = ui.ExternalSlot.new(1u32) else { return 2 }
@@ -654,7 +683,10 @@ priv fn run_app(opts: CliOptions) -> u8 needs { bgpu.Gpu, std.Log, ui.WindowHost
         backend_label: renderer.backend_label.clone()
         sim_bodies: sim.bodies.len()
     }
-    if !opts.note.is_empty() { state.note = opts.note.clone() }
+    if !opts.note.is_empty() {
+        state.note = opts.note.clone()
+        state.note_user_edited = true
+    }
 
     if opts.initial_scene == "sim" || loaded.len() == 0 {
         state.active_scene = .PhysicsSim
@@ -691,7 +723,7 @@ priv fn run_app(opts: CliOptions) -> u8 needs { bgpu.Gpu, std.Log, ui.WindowHost
             state.sim_contacts = snap.contact_count
         }
         if opts.auto_pin {
-            state.pin = pick_3d_pin(state, loaded.view_of(), sim, 0.69, 0.39)
+            apply_picked_pin(mut state, pick_3d_pin(state, loaded.view_of(), sim, 0.69, 0.39))
         }
         // Warm GPU pipelines once so HUD telemetry reflects steady-state frame time.
         let _ = render_and_upload(renderer, mut sh, mut state, loaded.view_of(), sim, ref_png) catch {
@@ -834,11 +866,11 @@ priv fn run_app(opts: CliOptions) -> u8 needs { bgpu.Gpu, std.Log, ui.WindowHost
         }
         if state.pending_pin_uv is .Some((u, v)) {
             state.pending_pin_uv = .None
-            state.pin = pick_3d_pin(state, loaded.view_of(), sim, u, v)
+            apply_picked_pin(mut state, pick_3d_pin(state, loaded.view_of(), sim, u, v))
         }
         if state.pending_pin_center {
             state.pending_pin_center = false
-            state.pin = pick_3d_pin(state, loaded.view_of(), sim, 0.55, 0.44)
+            apply_picked_pin(mut state, pick_3d_pin(state, loaded.view_of(), sim, 0.55, 0.44))
         }
 
         if state.scene_dirty || last_vp_px.len() == 0 {

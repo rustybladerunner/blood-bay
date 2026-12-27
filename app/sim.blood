@@ -7,8 +7,8 @@ namespace blood_bay
 pub enum SimShapeKind { ChamferBox, SmoothSphere }
 
 /// Static descriptor of one body in the simulation scene.
-@derive(Copy)
 pub struct SimBodySpec {
+    pub name: str
     pub body_id: bbox3d.BodyId
     pub kind: SimShapeKind
     pub half_extents: Vec3
@@ -43,6 +43,7 @@ pub struct PhysicsSim {
 priv fn add_slab(
     mut world: bbox3d.World,
     mut bodies: Vec<SimBodySpec>,
+    name: str,
     pos: Vec3,
     hx: f32,
     hy: f32,
@@ -62,6 +63,7 @@ priv fn add_slab(
     }
     let _ = world.create_hull(b, shape, bbox3d.Hull.from_box(hx, hy, hz))?
     bodies.push(SimBodySpec {
+        name: name.clone()
         body_id: b
         kind: .ChamferBox
         half_extents: vec3(hx, hy, hz)
@@ -117,7 +119,7 @@ pub fn PhysicsSim.new_monolith_demo(max_frames: u64 = 300) -> PhysicsSim fails {
     // Base plinth ring (3 staggered dark basalt slabs)
     for ix in 0..3 {
         let x = (ix.to_f32() - 1.0) * 1.18
-        add_slab(mut world, mut bodies, vec3(x, 0.14, 0.0), 0.56, 0.14, 0.56, 2.2, basalt)?
+        add_slab(mut world, mut bodies, "plinth_$ix", vec3(x, 0.14, 0.0), 0.56, 0.14, 0.56, 2.2, basalt)?
     }
 
     // 4 vertical architectural tiers: twin columns + cross lintels + crimson center keystones
@@ -128,37 +130,38 @@ pub fn PhysicsSim.new_monolith_demo(max_frames: u64 = 300) -> PhysicsSim fails {
         let spread: f32 = 1.12 - tier.to_f32() * 0.14
         let col_mat = if tier % 2 == 0 { steel } else { basalt }
         // Left, center-back, right precision columns
-        add_slab(mut world, mut bodies, vec3(-spread, col_cy, 0.22), 0.17, col_h * 0.5, 0.17, 1.8, col_mat)?
-        add_slab(mut world, mut bodies, vec3(spread, col_cy, 0.22), 0.17, col_h * 0.5, 0.17, 1.8, col_mat)?
-        add_slab(mut world, mut bodies, vec3(-spread, col_cy, -0.22), 0.17, col_h * 0.5, 0.17, 1.8, col_mat)?
-        add_slab(mut world, mut bodies, vec3(spread, col_cy, -0.22), 0.17, col_h * 0.5, 0.17, 1.8, col_mat)?
+        add_slab(mut world, mut bodies, "tier${tier}_col_fl", vec3(-spread, col_cy, 0.22), 0.17, col_h * 0.5, 0.17, 1.8, col_mat)?
+        add_slab(mut world, mut bodies, "tier${tier}_col_fr", vec3(spread, col_cy, 0.22), 0.17, col_h * 0.5, 0.17, 1.8, col_mat)?
+        add_slab(mut world, mut bodies, "tier${tier}_col_bl", vec3(-spread, col_cy, -0.22), 0.17, col_h * 0.5, 0.17, 1.8, col_mat)?
+        add_slab(mut world, mut bodies, "tier${tier}_col_br", vec3(spread, col_cy, -0.22), 0.17, col_h * 0.5, 0.17, 1.8, col_mat)?
         // Center crimson structural core block on alternating tiers
         if tier % 2 == 0 {
-            add_slab(mut world, mut bodies, vec3(0.0, col_cy, 0.0), 0.24, col_h * 0.5, 0.24, 2.0, crimson)?
+            add_slab(mut world, mut bodies, "tier${tier}_keystone", vec3(0.0, col_cy, 0.0), 0.24, col_h * 0.5, 0.24, 2.0, crimson)?
         } else {
-            add_slab(mut world, mut bodies, vec3(-0.32, col_cy, 0.0), 0.16, col_h * 0.5, 0.18, 1.8, titanium)?
-            add_slab(mut world, mut bodies, vec3(0.32, col_cy, 0.0), 0.16, col_h * 0.5, 0.18, 1.8, titanium)?
+            add_slab(mut world, mut bodies, "tier${tier}_core_l", vec3(-0.32, col_cy, 0.0), 0.16, col_h * 0.5, 0.18, 1.8, titanium)?
+            add_slab(mut world, mut bodies, "tier${tier}_core_r", vec3(0.32, col_cy, 0.0), 0.16, col_h * 0.5, 0.18, 1.8, titanium)?
         }
 
         // Machined titanium cross-lintel slab bridging the tier
         let lintel_h: f32 = 0.14
         let lintel_cy = tier_y + col_h + lintel_h * 0.5
         let lintel_hx = spread + 0.24
-        add_slab(mut world, mut bodies, vec3(0.0, lintel_cy, 0.0), lintel_hx, lintel_h * 0.5, 0.42, 2.1, titanium)?
+        add_slab(mut world, mut bodies, "tier${tier}_lintel", vec3(0.0, lintel_cy, 0.0), lintel_hx, lintel_h * 0.5, 0.42, 2.1, titanium)?
         tier_y += col_h + lintel_h
     }
 
     // Crown spire monoliths + crimson capstone
-    add_slab(mut world, mut bodies, vec3(-0.38, tier_y + 0.22, 0.0), 0.14, 0.22, 0.20, 1.6, basalt)?
-    add_slab(mut world, mut bodies, vec3(0.38, tier_y + 0.22, 0.0), 0.14, 0.22, 0.20, 1.6, basalt)?
-    add_slab(mut world, mut bodies, vec3(0.0, tier_y + 0.54, 0.0), 0.56, 0.10, 0.28, 1.9, titanium)?
-    add_slab(mut world, mut bodies, vec3(0.0, tier_y + 0.84, 0.0), 0.24, 0.20, 0.24, 2.2, crimson)?
+    add_slab(mut world, mut bodies, "crown_pillar_l", vec3(-0.38, tier_y + 0.22, 0.0), 0.14, 0.22, 0.20, 1.6, basalt)?
+    add_slab(mut world, mut bodies, "crown_pillar_r", vec3(0.38, tier_y + 0.22, 0.0), 0.14, 0.22, 0.20, 1.6, basalt)?
+    add_slab(mut world, mut bodies, "crown_beam", vec3(0.0, tier_y + 0.54, 0.0), 0.56, 0.10, 0.28, 1.9, titanium)?
+    add_slab(mut world, mut bodies, "crown_capstone", vec3(0.0, tier_y + 0.84, 0.0), 0.24, 0.20, 0.24, 2.2, crimson)?
 
     // Secondary flanking monolith stacks for rich debris silhouette
     for side in [-1.0f32, 1.0] {
+        let side_lbl = if side < 0.0 { "left" } else { "right" }
         for lvl in 0u64..3 {
             let cy = 0.18 + lvl.to_f32() * 0.36
-            add_slab(mut world, mut bodies, vec3(side * 2.15, cy, -0.35), 0.22, 0.18, 0.22, 1.7, if lvl == 2 { crimson } else { basalt })?
+            add_slab(mut world, mut bodies, "flank_${side_lbl}_$lvl", vec3(side * 2.15, cy, -0.35), 0.22, 0.18, 0.22, 1.7, if lvl == 2 { crimson } else { basalt })?
         }
     }
 
@@ -179,6 +182,7 @@ pub fn PhysicsSim.new_monolith_demo(max_frames: u64 = 300) -> PhysicsSim fails {
         bbox3d.Sphere { center: bbox3d.Vec3.ZERO, radius: 0.44 },
     )?
     bodies.push(SimBodySpec {
+        name: "impactor_sphere"
         body_id: impactor
         kind: .SmoothSphere
         half_extents: vec3(0.44, 0.44, 0.44)
@@ -235,25 +239,29 @@ pub fn PhysicsSim.frame_bounds(sim: PhysicsSim, frame_index: u64) -> Aabb {
     b
 }
 
-/// Raycast against the simulated rigid bodies at `frame_index` for 3D defect pinning.
-pub fn PhysicsSim.raycast(sim: PhysicsSim, ray: Ray, frame_index: u64) -> Option<RayHit> {
+/// Raycast against the simulated rigid bodies at `frame_index`, returning the named body and bounds.
+pub fn PhysicsSim.raycast_named(sim: PhysicsSim, ray: Ray, frame_index: u64) -> Option<NamedRayHit> {
     let f = sim.frame_view(frame_index)
-    let best: Option<RayHit> = .None
+    let best: Option<NamedRayHit> = .None
     for i in 0..sim.bodies.len() {
         if i >= f.poses.len() { break }
         let p = f.poses[i].position
-        let r = sim.bodies[i].half_extents.length()
+        let r = sim.bodies[i].half_extents.length() * 0.78
         let box_b = Aabb { min: vec3(p.x - r, p.y - r, p.z - r), max: vec3(p.x + r, p.y + r, p.z + r) }
         if ray_intersect_aabb(ray, box_b) is .Some(t) {
             let hit_pt = ray.origin.add(ray.dir.scale(t))
             let n = hit_pt.sub(p).normalize()
             let hit = RayHit { t, point: hit_pt, normal: n }
-            if best is .Some(prev) {
-                if hit.t < prev.t { best = .Some(hit) }
-            } else {
-                best = .Some(hit)
+            let replace = if best is .Some(prev) { hit.t < prev.hit.t } else { true }
+            if replace {
+                best = .Some(NamedRayHit { part_id: sim.bodies[i].name.clone(), part_bounds: box_b, hit })
             }
         }
     }
     best
+}
+
+/// Raycast against the simulated rigid bodies at `frame_index` for 3D defect pinning.
+pub fn PhysicsSim.raycast(sim: PhysicsSim, ray: Ray, frame_index: u64) -> Option<RayHit> {
+    if sim.raycast_named(ray, frame_index) is .Some(nh) { .Some(nh.hit) } else { .None }
 }

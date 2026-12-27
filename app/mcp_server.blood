@@ -1,0 +1,685 @@
+/// Embedded Model Context Protocol (MCP 2024-11-05) JSON-RPC 2.0 Stdio Server (`blood-bay --mcp`).
+/// Exposes live part assembly, deterministic `bbox3d` physics verification, 1280x720 4x MSAA
+/// hardware GPU snapshots, and binary `.glb` export for Claude Code, Cursor, Codex, and Antigravity.
+namespace blood_bay
+
+/// Buffered stdio framing reader supporting both NDJSON (`\n`) and LSP `Content-Length` framing.
+priv struct StdinFraming {
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    pos: u64 = 0
+    eof: bool = false
+    use_content_length: bool = false
+}
+
+priv fn StdinFraming.fill(mut r: StdinFraming) -> bool needs { std.sys.Stdio } {
+    if r.eof { return false }
+    // Compact consumed prefix before reading more bytes
+    if r.pos > 0 {
+        let rem = r.buf.len() - r.pos
+        let next = std.bytes.Bytes.with_capacity(std.num.max(rem, 4096u64))
+        if rem > 0 {
+            let v = r.buf.view_of()
+            next.push_bytes(v[r.pos..v.len()])
+        }
+        r.buf = move next
+        r.pos = 0
+    }
+    let got = std.sys.Stdio.read_in(mut r.buf) catch { std.sys.IoError { .. } => { r.eof = true; return false } }
+    if got == 0 {
+        r.eof = true
+        return false
+    }
+    true
+}
+
+priv fn StdinFraming.skip_ws(mut r: StdinFraming) needs { std.sys.Stdio } {
+    while true {
+        while r.pos < r.buf.len() {
+            let b = r.buf.view_of()[r.pos]
+            if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+                r.pos += 1
+            } else {
+                return
+            }
+        }
+        if !r.fill() { return }
+    }
+}
+
+priv fn StdinFraming.read_line(mut r: StdinFraming) -> Option<str> needs { std.sys.Stdio } {
+    while true {
+        let start = r.pos
+        let found_nl: Option<(u64, u64)> = .None
+        {
+            let v = r.buf.view_of()
+            let i = start
+            while i < v.len() {
+                if v[i] == '\n' {
+                    let end = if i > start && v[i - 1] == '\r' { i - 1 } else { i }
+                    found_nl = .Some((end, i + 1))
+                    break
+                }
+                i += 1
+            }
+        }
+        if found_nl is .Some((end, next_pos)) {
+            let s = std.text.from_utf8_slice(r.buf.view_of()[start..end]) catch {
+                std.Malformed { .. } => {
+                    r.pos = next_pos
+                    std.sys.Stdio.eprintln("mcp stdin invalid UTF-8 line")
+                    return .None
+                }
+            }
+            r.pos = next_pos
+            return .Some(s)
+        }
+        if !r.fill() {
+            if r.pos < r.buf.len() {
+                let s_start = r.pos
+                let s_end = r.buf.len()
+                let s = std.text.from_utf8_slice(r.buf.view_of()[s_start..s_end]) catch {
+                    std.Malformed { .. } => {
+                        r.pos = s_end
+                        std.sys.Stdio.eprintln("mcp stdin invalid UTF-8 tail")
+                        return .None
+                    }
+                }
+                r.pos = s_end
+                return .Some(s)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn StdinFraming.read_exact(mut r: StdinFraming, n: u64) -> Option<str> needs { std.sys.Stdio } {
+    while r.buf.len() - r.pos < n {
+        if !r.fill() { return .None }
+    }
+    let v = r.buf.view_of()
+    let s = std.text.from_utf8_slice(v[r.pos..(r.pos + n)]) catch { std.Malformed { .. } => return .None }
+    r.pos += n
+    .Some(s)
+}
+
+priv fn StdinFraming.next_message(mut r: StdinFraming) -> Option<str> needs { std.sys.Stdio } {
+    r.skip_ws()
+    if r.pos >= r.buf.len() { return .None }
+    let first = r.buf.view_of()[r.pos]
+    if first == '{' || first == '[' {
+        r.use_content_length = false
+        return r.read_line()
+    }
+    // Content-Length header framing
+    r.use_content_length = true
+    let content_len: u64 = 0
+    while true {
+        let .Some(line) = r.read_line() else { return .None }
+        let trimmed = line.trim()
+        if trimmed.is_empty() { break }
+        if trimmed.starts_with("Content-Length:") || trimmed.starts_with("content-length:") {
+            let parts = trimmed.split(":")
+            if parts.len() >= 2 {
+                content_len = std.num.parse_u64(parts[1].trim()) ?? 0
+            }
+        }
+    }
+    if content_len == 0 { return .None }
+    r.read_exact(content_len)
+}
+
+/// Stateful Blood Bay MCP session wrapping an `AssemblyWorld`.
+pub struct McpSession {
+    pub world: AssemblyWorld
+}
+
+pub fn McpSession.open(preset: WorldPreset = .StudioFloor) -> McpSession fails { bbox3d.WorldError } {
+    McpSession { world: AssemblyWorld.open(preset)? }
+}
+
+priv fn json_f32(v: std.json.Value, fallback: f32) -> f32 {
+    if v.as_f64() is .Some(f) { return f.to_f32() }
+    if v.as_i64() is .Some(i) { return i.to_f32() }
+    if v.as_u64() is .Some(u) { return u.to_f32() }
+    fallback
+}
+
+priv fn parse_vec3_opt(obj: std.json.Value, key: str) -> Option<Vec3> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    if v.is_array() && v.len() >= 3 {
+        let x = if v.at_view(0) is .Some(c) { json_f32(c, 0.0) } else { 0.0 }
+        let y = if v.at_view(1) is .Some(c) { json_f32(c, 0.0) } else { 0.0 }
+        let z = if v.at_view(2) is .Some(c) { json_f32(c, 0.0) } else { 0.0 }
+        return .Some(vec3(x, y, z))
+    }
+    if v.is_object() {
+        let x = if v.get_view("x") is .Some(c) { json_f32(c, 0.0) } else { 0.0 }
+        let y = if v.get_view("y") is .Some(c) { json_f32(c, 0.0) } else { 0.0 }
+        let z = if v.get_view("z") is .Some(c) { json_f32(c, 0.0) } else { 0.0 }
+        return .Some(vec3(x, y, z))
+    }
+    .None
+}
+
+priv fn parse_scale_opt(obj: std.json.Value, key: str) -> Option<Vec3> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    if v.is_number() {
+        let s = json_f32(v, 1.0)
+        return .Some(vec3(s, s, s))
+    }
+    parse_vec3_opt(obj, key)
+}
+
+priv fn parse_rot_opt(obj: std.json.Value, key: str) -> Option<Quat> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    if v.is_array() {
+        if v.len() >= 4 {
+            let x = if v.at_view(0) is .Some(c) { json_f32(c, 0.0) } else { 0.0 }
+            let y = if v.at_view(1) is .Some(c) { json_f32(c, 0.0) } else { 0.0 }
+            let z = if v.at_view(2) is .Some(c) { json_f32(c, 0.0) } else { 0.0 }
+            let w = if v.at_view(3) is .Some(c) { json_f32(c, 1.0) } else { 1.0 }
+            return .Some(Quat { x, y, z, w }.normalize())
+        }
+        if v.len() >= 3 {
+            let rx = if v.at_view(0) is .Some(c) { json_f32(c, 0.0) } else { 0.0 }
+            let ry = if v.at_view(1) is .Some(c) { json_f32(c, 0.0) } else { 0.0 }
+            let rz = if v.at_view(2) is .Some(c) { json_f32(c, 0.0) } else { 0.0 }
+            return .Some(Quat.from_euler_deg(rx, ry, rz))
+        }
+    }
+    if v.is_object() {
+        if v.get_view("w").is_some() {
+            let x = if v.get_view("x") is .Some(c) { json_f32(c, 0.0) } else { 0.0 }
+            let y = if v.get_view("y") is .Some(c) { json_f32(c, 0.0) } else { 0.0 }
+            let z = if v.get_view("z") is .Some(c) { json_f32(c, 0.0) } else { 0.0 }
+            let w = if v.get_view("w") is .Some(c) { json_f32(c, 1.0) } else { 1.0 }
+            return .Some(Quat { x, y, z, w }.normalize())
+        }
+        let rx = if v.get_view("x") is .Some(c) { json_f32(c, 0.0) } else { 0.0 }
+        let ry = if v.get_view("y") is .Some(c) { json_f32(c, 0.0) } else { 0.0 }
+        let rz = if v.get_view("z") is .Some(c) { json_f32(c, 0.0) } else { 0.0 }
+        return .Some(Quat.from_euler_deg(rx, ry, rz))
+    }
+    .None
+}
+
+priv fn parse_material_opt(obj: std.json.Value, key: str) -> Option<PbrMaterial> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    if v.as_str() is .Some(name) {
+        return .Some(PbrMaterial.from_name(name))
+    }
+    if v.is_object() {
+        let base = if v.get_view("preset") is .Some(pv) {
+            if pv.as_str() is .Some(pn) { PbrMaterial.from_name(pn) } else { PbrMaterial.titanium() }
+        } else {
+            PbrMaterial.titanium()
+        }
+        if v.get_view("color") is .Some(cv) && cv.is_array() && cv.len() >= 3 {
+            base.r = if cv.at_view(0) is .Some(c) { json_f32(c, base.r) } else { base.r }
+            base.g = if cv.at_view(1) is .Some(c) { json_f32(c, base.g) } else { base.g }
+            base.b = if cv.at_view(2) is .Some(c) { json_f32(c, base.b) } else { base.b }
+        }
+        if v.get_view("r") is .Some(c) { base.r = json_f32(c, base.r) }
+        if v.get_view("g") is .Some(c) { base.g = json_f32(c, base.g) }
+        if v.get_view("b") is .Some(c) { base.b = json_f32(c, base.b) }
+        if v.get_view("metallic") is .Some(c) { base.metallic = std.f32.clamp(json_f32(c, base.metallic), 0.0, 1.0) }
+        if v.get_view("roughness") is .Some(c) { base.roughness = std.f32.clamp(json_f32(c, base.roughness), 0.04, 1.0) }
+        if v.get_view("emissive") is .Some(ev) && ev.is_array() && ev.len() >= 3 {
+            base.er = if ev.at_view(0) is .Some(c) { json_f32(c, 0.0) } else { 0.0 }
+            base.eg = if ev.at_view(1) is .Some(c) { json_f32(c, 0.0) } else { 0.0 }
+            base.eb = if ev.at_view(2) is .Some(c) { json_f32(c, 0.0) } else { 0.0 }
+        }
+        return .Some(base)
+    }
+    .None
+}
+
+priv fn parse_camera_spec(args: std.json.Value) -> SnapCameraSpec {
+    let .Some(cv) = args.get_view("camera") else { return SnapCameraSpec {} }
+    if cv.as_str() is .Some(s) {
+        let p: u8 = match s {
+            "front" => 1u8
+            "side" => 2u8
+            "top" => 3u8
+            "iso" => 4u8
+            _ => 0u8
+        }
+        return SnapCameraSpec { preset: p }
+    }
+    if cv.is_object() {
+        let cam = OrbitCamera.studio_default()
+        if parse_vec3_opt(cv, "target") is .Some(t) { cam.target = t }
+        if parse_vec3_opt(cv, "eye") is .Some(eye) {
+            let d = eye.sub(cam.target)
+            let dist = std.f32.max(d.length(), 0.5)
+            cam.distance = dist
+            cam.elevation = std.f32.clamp(std.f32.asin(std.f32.clamp(d.y / dist, -0.98, 0.98)), 0.06, 1.48)
+            cam.azimuth = std.f32.atan2(d.x, d.z)
+        } else {
+            if cv.get_view("azimuth_deg") is .Some(v) { cam.azimuth = json_f32(v, 28.0) * DEG_TO_RAD }
+            if cv.get_view("elevation_deg") is .Some(v) { cam.elevation = std.f32.clamp(json_f32(v, 20.0) * DEG_TO_RAD, 0.06, 1.48) }
+            if cv.get_view("distance") is .Some(v) { cam.distance = std.f32.clamp(json_f32(v, 5.5), 0.8, 45.0) }
+        }
+        if cv.get_view("fov_deg") is .Some(v) { cam.fov_deg = std.f32.clamp(json_f32(v, 38.0), 18.0, 75.0) }
+        return SnapCameraSpec { preset: 5u8, custom_cam: cam }
+    }
+    SnapCameraSpec {}
+}
+
+priv enum RpcId {
+    Null
+    Int(i64)
+    Uint(u64)
+    Str(str)
+}
+
+priv fn extract_rpc_id(root: std.json.Value) -> RpcId {
+    let .Some(iv) = root.get_view("id") else { return .Null }
+    if iv.as_i64() is .Some(n) { return .Int(n) }
+    if iv.as_u64() is .Some(u) { return .Uint(u) }
+    if iv.as_str() is .Some(s) { return .Str(s) }
+    .Null
+}
+
+priv fn write_id_field(mut w: std.json.Writer, id_val: RpcId) {
+    match id_val {
+        .Int(n) => w.field_i64("id", n)
+        .Uint(u) => w.field_u64("id", u)
+        .Str(s) => w.field_str("id", s)
+        .Null => w.field_null("id")
+    }
+}
+
+priv fn make_rpc_error(id_val: RpcId, code: i64, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    write_id_field(mut w, id_val)
+    w.field_object("error") { mut w =>
+        w.field_i64("code", code)
+        w.field_str("message", message)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn make_tool_result(id_val: RpcId, payload_json: str, is_error: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    write_id_field(mut w, id_val)
+    w.field_object("result") { mut w =>
+        w.field_array("content") { mut w =>
+            w.object { mut w =>
+                w.field_str("type", "text")
+                w.field_str("text", payload_json)
+            }
+        }
+        w.field_bool("isError", is_error)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_tool_schema(mut w: std.json.Writer, name: str, desc: str, props_json: str, required: [str]) {
+    w.object { mut w =>
+        w.field_str("name", name)
+        w.field_str("description", desc)
+        w.field_object("inputSchema") { mut w =>
+            w.field_str("type", "object")
+            w.field_raw("properties", props_json) catch { std.json.Bad { .. } => w.field_object("properties") { mut _w => {} } }
+            if required.len() > 0 {
+                w.field_array("required") { mut w =>
+                    for r in required { w.str(r) }
+                }
+            }
+        }
+    }
+}
+
+priv fn build_tools_list_response(id_val: RpcId) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    write_id_field(mut w, id_val)
+    w.field_object("result") { mut w =>
+        w.field_array("tools") { mut w =>
+            write_tool_schema(
+                mut w,
+                "world_reset",
+                "Reset the live Blood Bay physics & assembly world to a clean studio floor or empty void.",
+                """
+                {"preset":{"type":"string","enum":["studio_floor","empty_void"],"description":"Initial stage preset (default: studio_floor)"}}
+                """,
+                [],
+            )
+            write_tool_schema(
+                mut w,
+                "spawn_part",
+                "Spawn or replace a named parametric part (box, cylinder, sphere, ramp, panel) or .glb/.obj mesh in both bgpu and bbox3d.",
+                """
+                {"id":{"type":"string"},"shape":{"type":"string","enum":["box","cylinder","sphere","ramp","panel","glb","obj"]},"mesh_path":{"type":"string"},"pos":{"type":"array","items":{"type":"number"}},"rot":{"type":"array","items":{"type":"number"},"description":"Euler degrees [rx,ry,rz] or quaternion [x,y,z,w]"},"scale":{"type":"array","items":{"type":"number"},"description":"Full extents [w,h,d] in meters for primitives, or XYZ scale for meshes"},"material":{"description":"Preset name (titanium, crimson, basalt, concrete, brass, alabaster, obsidian) or {color:[r,g,b],metallic,roughness}"},"mass":{"type":"number"},"static":{"type":"boolean"}}
+                """,
+                ["id"],
+            )
+            write_tool_schema(
+                mut w,
+                "spawn_glb",
+                "Load a .glb binary glTF mesh as a named rigid body into both bgpu and bbox3d.",
+                """
+                {"id":{"type":"string"},"path":{"type":"string"},"pos":{"type":"array","items":{"type":"number"}},"rot":{"type":"array","items":{"type":"number"}},"scale":{"type":"array","items":{"type":"number"}},"material":{"description":"Optional material override"},"mass":{"type":"number"},"static":{"type":"boolean"}}
+                """,
+                ["id", "path"],
+            )
+            write_tool_schema(
+                mut w,
+                "update_part",
+                "Update position, rotation, scale, material, mass, or static state of an existing named part live.",
+                """
+                {"id":{"type":"string"},"pos":{"type":"array","items":{"type":"number"}},"rot":{"type":"array","items":{"type":"number"}},"scale":{"type":"array","items":{"type":"number"}},"material":{"description":"Material preset or object"},"mass":{"type":"number"},"static":{"type":"boolean"}}
+                """,
+                ["id"],
+            )
+            write_tool_schema(
+                mut w,
+                "remove_part",
+                "Remove a named part from the live assembly & bbox3d physics world.",
+                """
+                {"id":{"type":"string"}}
+                """,
+                ["id"],
+            )
+            write_tool_schema(
+                mut w,
+                "step_physics",
+                "Advance deterministic bbox3d physics N frames and return per-body telemetry (pos, rot, lin_vel, max_displacement, settled, fell_below_floor, contacts_count, overlapping_pairs).",
+                """
+                {"frames":{"type":"integer","description":"Number of 60 Hz frames to simulate (default: 180)"},"dt":{"type":"number","description":"Fixed timestep in seconds (default: 0.0166667)"}}
+                """,
+                [],
+            )
+            write_tool_schema(
+                mut w,
+                "capture_snap",
+                "Render a clean 1280x720 4x MSAA hardware GPU PNG of the assembled scene and return path + GPU frame time.",
+                """
+                {"camera":{"description":"Preset (hero, front, side, top, iso) or {eye,target,azimuth_deg,elevation_deg,distance}"},"mode":{"type":"string","enum":["pbr","wireframe","normals","bounds"]},"theme":{"type":"string","enum":["alabaster","obsidian"]},"lighting":{"type":"string","enum":["octabox","photo","contrast","fill","noir"]},"exposure":{"type":"number"},"highlight_part":{"type":"string"},"out_path":{"type":"string"}}
+                """,
+                ["out_path"],
+            )
+            write_tool_schema(
+                mut w,
+                "export_glb",
+                "Export the current assembled scene (with live post-physics poses and PBR materials) to a clean binary .glb file.",
+                """
+                {"out_path":{"type":"string"}}
+                """,
+                ["out_path"],
+            )
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn execute_cpu_tool(
+    mut session: McpSession,
+    tool_name: str,
+    args: std.json.Value,
+) -> (str, bool) needs { std.sys.Fs } {
+    if tool_name == "world_reset" {
+        let preset_s = if args.get_view("preset") is .Some(v) { v.as_str() ?? "studio_floor" } else { "studio_floor" }
+        let preset = WorldPreset.parse(preset_s)
+        session.world.reset(preset) catch {
+            err => return ("{\"error\":\"bbox3d reset failed: ${world_error_name(err)}\"}", true)
+        }
+        return ("{\"ok\":true,\"preset\":\"${preset.slug()}\",\"parts_count\":0}", false)
+    }
+
+    if tool_name == "spawn_part" || tool_name == "spawn_glb" {
+        let id = if args.get_view("id") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let shape = if tool_name == "spawn_glb" {
+            PartShape.GlbMesh
+        } else {
+            let s = if args.get_view("shape") is .Some(v) { v.as_str() ?? "box" } else { "box" }
+            PartShape.parse(s)
+        }
+        let mesh_path = if args.get_view("path") is .Some(v) {
+            v.as_str() ?? ""
+        } else if args.get_view("mesh_path") is .Some(v) {
+            v.as_str() ?? ""
+        } else {
+            ""
+        }
+        let pos = parse_vec3_opt(args, "pos") ?? vec3(0.0, 0.5, 0.0)
+        let rot = parse_rot_opt(args, "rot") ?? Quat.identity()
+        let scale = parse_scale_opt(args, "scale") ?? vec3(1.0, 1.0, 1.0)
+        let mat_opt = parse_material_opt(args, "material")
+        let has_custom_material = mat_opt.is_some()
+        let material = mat_opt ?? PbrMaterial.titanium()
+        let mass = if args.get_view("mass") is .Some(v) { json_f32(v, 2.0) } else { 2.0 }
+        let is_static = if args.get_view("static") is .Some(v) { v.as_bool() ?? false } else { false }
+        let spec = SpawnPartSpec {
+            id: id.clone()
+            shape
+            mesh_path
+            pos
+            rot
+            scale
+            material
+            has_custom_material
+            mass
+            is_static
+        }
+        session.world.spawn_part(spec) catch {
+            AssetError { message } => return ("{\"error\":\"$message\"}", true)
+            bbox3d.WorldError.StaleId | bbox3d.WorldError.InvalidInput | bbox3d.WorldError.TooManyShapes | bbox3d.WorldError.NotStatic | bbox3d.WorldError.WrongJointType => return ("{\"error\":\"bbox3d physics error spawning $id\"}", true)
+            std.sys.IoError { .. } => return ("{\"error\":\"I/O error loading mesh for $id\"}", true)
+        }
+        return ("{\"ok\":true,\"id\":\"$id\",\"shape\":\"${shape.slug()}\",\"parts_count\":${session.world.parts.len()}}", false)
+    }
+
+    if tool_name == "update_part" {
+        let id = if args.get_view("id") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let mass_opt: Option<f32> = if args.get_view("mass") is .Some(v) { .Some(json_f32(v, 2.0)) } else { .None }
+        let static_opt: Option<bool> = if args.get_view("static") is .Some(v) { v.as_bool() } else { .None }
+        let patch = UpdatePartPatch {
+            id: id.clone()
+            pos: parse_vec3_opt(args, "pos")
+            rot: parse_rot_opt(args, "rot")
+            scale: parse_scale_opt(args, "scale")
+            material: parse_material_opt(args, "material")
+            mass: mass_opt
+            is_static: static_opt
+        }
+        session.world.update_part(patch) catch {
+            AssetError { message } => return ("{\"error\":\"$message\"}", true)
+            bbox3d.WorldError.StaleId | bbox3d.WorldError.InvalidInput | bbox3d.WorldError.TooManyShapes | bbox3d.WorldError.NotStatic | bbox3d.WorldError.WrongJointType => return ("{\"error\":\"bbox3d physics error updating $id\"}", true)
+        }
+        return ("{\"ok\":true,\"id\":\"$id\",\"parts_count\":${session.world.parts.len()}}", false)
+    }
+
+    if tool_name == "remove_part" {
+        let id = if args.get_view("id") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let removed = session.world.remove_part(id) catch {
+            err => return ("{\"error\":\"bbox3d error removing $id: ${world_error_name(err)}\"}", true)
+        }
+        return ("{\"ok\":true,\"removed\":$removed,\"id\":\"$id\",\"parts_count\":${session.world.parts.len()}}", false)
+    }
+
+    if tool_name == "step_physics" {
+        let frames = if args.get_view("frames") is .Some(v) { v.as_u64() ?? 180u64 } else { 180u64 }
+        let dt = if args.get_view("dt") is .Some(v) { json_f32(v, 0.016666668) } else { 0.016666668 }
+        let report = session.world.step_physics(frames, dt) catch {
+            err => return ("{\"error\":\"bbox3d step failed: ${world_error_name(err)}\"}", true)
+        }
+        return (std.json.encode(report), false)
+    }
+
+    if tool_name == "export_glb" {
+        let out_path = if args.get_view("out_path") is .Some(v) { v.as_str() ?? ".blood-bay/export.glb" } else { ".blood-bay/export.glb" }
+        let report = session.world.export_glb(out_path) catch {
+            AssetError { message } => return ("{\"error\":\"$message\"}", true)
+            std.sys.IoError { .. } => return ("{\"error\":\"I/O error writing GLB to $out_path\"}", true)
+        }
+        return (std.json.encode(report), false)
+    }
+
+    ("{\"error\":\"unknown tool: $tool_name\"}", true)
+}
+
+priv fn parse_snap_request(args: std.json.Value) -> CaptureSnapRequest {
+    let mode_s = if args.get_view("mode") is .Some(v) { v.as_str() ?? "pbr" } else { "pbr" }
+    let theme_s = if args.get_view("theme") is .Some(v) { v.as_str() ?? "alabaster" } else { "alabaster" }
+    let light_s = if args.get_view("lighting") is .Some(v) { v.as_str() ?? "octabox" } else { "octabox" }
+    let exp = if args.get_view("exposure") is .Some(v) { std.f32.clamp(json_f32(v, 1.15), 0.45, 2.2) } else { 1.15 }
+    let hdri = if args.get_view("hdri_bg") is .Some(v) { v.as_bool() ?? false } else { false }
+    let hi = if args.get_view("highlight_part") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let out_p = if args.get_view("out_path") is .Some(v) { v.as_str() ?? ".blood-bay/mcp-snap.png" } else { ".blood-bay/mcp-snap.png" }
+    CaptureSnapRequest {
+        camera: parse_camera_spec(args)
+        mode: parse_mode_str(mode_s)
+        theme: parse_theme_str(theme_s)
+        lighting: parse_lighting_str(light_s)
+        exposure: exp
+        backdrop: if hdri { .HdriDome } else { .StudioCyclorama }
+        highlight_part: hi
+        out_path: out_p
+    }
+}
+
+priv fn handle_protocol_method(method: str, id_val: RpcId) -> Option<str> {
+    if method == "initialize" {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("jsonrpc", "2.0")
+        write_id_field(mut w, id_val)
+        w.field_object("result") { mut w =>
+            w.field_str("protocolVersion", "2024-11-05")
+            w.field_object("capabilities") { mut w =>
+                w.field_object("tools") { mut _w => {} }
+            }
+            w.field_object("serverInfo") { mut w =>
+                w.field_str("name", "blood-bay")
+                w.field_str("version", "0.2.0")
+            }
+        }
+        w.end_object()
+        return .Some(w.finish())
+    }
+    if method == "notifications/initialized" || method == "notifications/cancelled" {
+        return .None
+    }
+    if method == "ping" {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("jsonrpc", "2.0")
+        write_id_field(mut w, id_val)
+        w.field_object("result") { mut _w => {} }
+        w.end_object()
+        return .Some(w.finish())
+    }
+    if method == "tools/list" {
+        return .Some(build_tools_list_response(id_val))
+    }
+    .None
+}
+
+/// Process a single JSON-RPC 2.0 MCP request without GPU (ideal for pure CPU unit tests).
+pub fn McpSession.handle_request_cpu(mut s: McpSession, raw_json: str) -> Option<str> needs { std.sys.Fs } {
+    let root = std.json.Value.parse(raw_json) catch {
+        std.json.Bad { .. } => return .Some(make_rpc_error(.Null, -32700, "invalid JSON"))
+    }
+    let id_val = extract_rpc_id(root)
+    let method = if root.get_view("method") is .Some(mv) { mv.as_str() ?? "" } else { "" }
+    if method == "notifications/initialized" || method == "notifications/cancelled" { return .None }
+    if handle_protocol_method(method, id_val) is .Some(resp) { return .Some(resp) }
+    if method != "tools/call" {
+        return .Some(make_rpc_error(id_val, -32601, "method not found: $method"))
+    }
+    let .Some(params) = root.get_view("params") else {
+        return .Some(make_rpc_error(id_val, -32602, "missing params"))
+    }
+    let tool_name = if params.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+    if tool_name == "capture_snap" {
+        return .Some(make_tool_result(id_val, "{\"error\":\"GPU renderer unavailable in CPU-only session\"}", true))
+    }
+    let fallback = std.json.Value.parse("{}") catch { std.json.Bad { .. } => return .Some(make_rpc_error(id_val, -32603, "internal JSON init error")) }
+    let (payload, is_err) = if params.get_view("arguments") is .Some(av) {
+        execute_cpu_tool(mut s, tool_name, av)
+    } else {
+        execute_cpu_tool(mut s, tool_name, fallback)
+    }
+    .Some(make_tool_result(id_val, payload, is_err))
+}
+
+/// Process a single JSON-RPC 2.0 MCP request with live hardware `StudioRenderer` GPU support.
+pub fn McpSession.handle_request_gpu(
+    mut s: McpSession,
+    raw_json: str,
+    mut renderer: StudioRenderer,
+) -> Option<str> needs { bgpu.Gpu, std.Log, std.sys.Fs } {
+    let root = std.json.Value.parse(raw_json) catch {
+        std.json.Bad { .. } => return .Some(make_rpc_error(.Null, -32700, "invalid JSON"))
+    }
+    let method = if root.get_view("method") is .Some(mv) { mv.as_str() ?? "" } else { "" }
+    if method == "tools/call" {
+        if root.get_view("params") is .Some(params) {
+            let tool_name = if params.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+            if tool_name == "capture_snap" {
+                let id_val = extract_rpc_id(root)
+                let fallback = std.json.Value.parse("{}") catch {
+                    std.json.Bad { .. } => return .Some(make_rpc_error(id_val, -32603, "internal JSON init error"))
+                }
+                let req = if params.get_view("arguments") is .Some(av) { parse_snap_request(av) } else { parse_snap_request(fallback) }
+                let rep = s.world.capture_snap(mut renderer, req) catch {
+                    AssetError { message } => return .Some(make_tool_result(id_val, "{\"error\":\"$message\"}", true))
+                    bgpu.Error { message, .. } => return .Some(make_tool_result(id_val, "{\"error\":\"GPU capture error: $message\"}", true))
+                    std.sys.IoError { .. } => return .Some(make_tool_result(id_val, "{\"error\":\"I/O error writing snapshot PNG\"}", true))
+                }
+                return .Some(make_tool_result(id_val, std.json.encode(rep), false))
+            }
+        }
+    }
+    s.handle_request_cpu(raw_json)
+}
+
+priv fn write_framed_response(resp: str, use_content_length: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if use_content_length {
+        let frame = "Content-Length: ${resp.len()}\r\n\r\n$resp"
+        std.sys.Stdio.write_out(frame)?
+    } else {
+        let line = "$resp\n"
+        std.sys.Stdio.write_out(line)?
+    }
+}
+
+/// Run the embedded MCP / JSON-RPC 2.0 stdio server (`blood-bay --mcp`).
+pub fn run_mcp_server() -> u8 needs { bgpu.Gpu, std.Log, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let session = McpSession.open(.StudioFloor) catch {
+        err => {
+            std.sys.Stdio.eprintln("mcp init failed: ${world_error_name(err)}")
+            return 2
+        }
+    }
+    let renderer = StudioRenderer.open(1280u32, 720u32, 64u32, 64u32) catch {
+        bgpu.Error { message, .. } => {
+            std.sys.Stdio.eprintln("mcp bgpu init failed: $message")
+            return 2
+        }
+    }
+    defer renderer.close()
+
+    let reader = StdinFraming {}
+    while true {
+        let .Some(msg) = reader.next_message() else { break }
+        if msg.trim().is_empty() { continue }
+        if session.handle_request_gpu(msg, mut renderer) is .Some(resp) {
+            write_framed_response(resp, reader.use_content_length) catch {
+                std.sys.IoError { .. } => return 0
+            }
+        }
+    }
+    0
+}

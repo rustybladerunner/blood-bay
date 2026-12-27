@@ -80,6 +80,37 @@ pub fn PbrMaterial.brushed_steel() -> PbrMaterial {
     PbrMaterial { r: 0.56, g: 0.60, b: 0.66, a: 1.0, metallic: 0.88, roughness: 0.30 }
 }
 
+pub fn PbrMaterial.concrete() -> PbrMaterial {
+    PbrMaterial { r: 0.62, g: 0.61, b: 0.59, a: 1.0, metallic: 0.04, roughness: 0.72 }
+}
+
+pub fn PbrMaterial.brass() -> PbrMaterial {
+    PbrMaterial { r: 0.78, g: 0.63, b: 0.28, a: 1.0, metallic: 0.92, roughness: 0.22 }
+}
+
+pub fn PbrMaterial.alabaster_ceramic() -> PbrMaterial {
+    PbrMaterial { r: 0.88, g: 0.87, b: 0.84, a: 1.0, metallic: 0.05, roughness: 0.34 }
+}
+
+pub fn PbrMaterial.obsidian_metal() -> PbrMaterial {
+    PbrMaterial { r: 0.11, g: 0.12, b: 0.15, a: 1.0, metallic: 0.76, roughness: 0.28 }
+}
+
+/// Resolve a named studio material slug (e.g. `"crimson"`, `"titanium"`, `"concrete"`, `"brass"`).
+pub fn PbrMaterial.from_name(name: str) -> PbrMaterial {
+    match name {
+        "crimson" | "blood" | "blood_red" | "red" => PbrMaterial.crimson_anodized()
+        "basalt" | "dark" | "slate" => PbrMaterial.basalt()
+        "gunmetal" | "charcoal" => PbrMaterial.gunmetal()
+        "steel" | "brushed_steel" => PbrMaterial.brushed_steel()
+        "concrete" | "stone" => PbrMaterial.concrete()
+        "brass" | "gold" => PbrMaterial.brass()
+        "alabaster" | "ceramic" | "white" => PbrMaterial.alabaster_ceramic()
+        "obsidian" | "black" => PbrMaterial.obsidian_metal()
+        _ => PbrMaterial.titanium()
+    }
+}
+
 /// A single triangle-list submesh bound to a scene node and PBR material.
 pub struct SubMesh {
     pub name: str
@@ -183,12 +214,22 @@ priv fn sample_channel(ch: AnimChannel, time_s: f32) -> [f32; 4] {
     ]
 }
 
-/// Raycast against all submeshes of an asset at timestamp `time_s`.
-pub fn AssetScene.raycast(scene: AssetScene, ray: Ray, time_s: f32) -> Option<RayHit> {
-    let best: Option<RayHit> = .None
+/// Named raycast hit capturing the exact picked part identifier and its world bounding box.
+pub struct NamedRayHit {
+    pub part_id: str
+    pub part_bounds: Aabb
+    pub hit: RayHit
+}
+
+/// Raycast against all submeshes of an asset at timestamp `time_s`, returning the clicked submesh name and bounds.
+pub fn AssetScene.raycast_named(scene: AssetScene, ray: Ray, time_s: f32) -> Option<NamedRayHit> {
+    let best: Option<NamedRayHit> = .None
     for sub in scene.submeshes {
         let world = scene.eval_submesh_transform(sub, time_s)
         let tri_count = sub.vertices.len() / 3
+        let wb = Aabb.empty()
+        wb.include(world.transform_point(sub.local_bounds.min))
+        wb.include(world.transform_point(sub.local_bounds.max))
         for ti in 0..tri_count {
             let v0 = sub.vertices[ti * 3]
             let v1 = sub.vertices[ti * 3 + 1]
@@ -197,15 +238,19 @@ pub fn AssetScene.raycast(scene: AssetScene, ray: Ray, time_s: f32) -> Option<Ra
             let p1 = world.transform_point(vec3(v1.px, v1.py, v1.pz))
             let p2 = world.transform_point(vec3(v2.px, v2.py, v2.pz))
             if ray_intersect_triangle(ray, p0, p1, p2) is .Some(hit) {
-                if best is .Some(prev) {
-                    if hit.t < prev.t { best = .Some(hit) }
-                } else {
-                    best = .Some(hit)
+                let replace = if best is .Some(prev) { hit.t < prev.hit.t } else { true }
+                if replace {
+                    best = .Some(NamedRayHit { part_id: sub.name.clone(), part_bounds: wb, hit })
                 }
             }
         }
     }
     best
+}
+
+/// Raycast against all submeshes of an asset at timestamp `time_s`.
+pub fn AssetScene.raycast(scene: AssetScene, ray: Ray, time_s: f32) -> Option<RayHit> {
+    if scene.raycast_named(ray, time_s) is .Some(nh) { .Some(nh.hit) } else { .None }
 }
 
 /// Helper to push one triangle with exact barycentric coordinates `(1,0,0), (0,1,0), (0,0,1)`.
@@ -277,6 +322,91 @@ pub fn build_chamfered_unit_box(bevel: f32) -> Vec<Vertex> {
         }
     }
     out
+}
+
+/// Build a chamfered architectural cylinder (`radius = 1.0`, `y in [-1, 1]`) with crisp 45-degree end bevels.
+pub fn build_beveled_cylinder(sides: u64 = 28, bevel: f32 = 0.08) -> Vec<Vertex> {
+    let n = std.num.max(sides, 12u64)
+    let b = std.f32.clamp(bevel, 0.02, 0.20)
+    let r_in = 1.0 - b
+    let y_in = 1.0 - b
+    let out: Vec<Vertex> = []
+    let top_c = vec3(0.0, 1.0, 0.0)
+    let bot_c = vec3(0.0, -1.0, 0.0)
+    let up = vec3(0.0, 1.0, 0.0)
+    let dn = vec3(0.0, -1.0, 0.0)
+    for i in 0..n {
+        let a0 = TAU * i.to_f32() / n.to_f32()
+        let a1 = TAU * (i + 1).to_f32() / n.to_f32()
+        let (s0, c0) = a0.sin_cos()
+        let (s1, c1) = a1.sin_cos()
+        let rn0 = vec3(c0, 0.0, s0)
+        let rn1 = vec3(c1, 0.0, s1)
+        let bn_t0 = vec3(c0, 1.0, s0).normalize()
+        let bn_t1 = vec3(c1, 1.0, s1).normalize()
+        let bn_b0 = vec3(c0, -1.0, s0).normalize()
+        let bn_b1 = vec3(c1, -1.0, s1).normalize()
+
+        let p_tc0 = vec3(c0 * r_in, 1.0, s0 * r_in)
+        let p_tc1 = vec3(c1 * r_in, 1.0, s1 * r_in)
+        let p_tu0 = vec3(c0, y_in, s0)
+        let p_tu1 = vec3(c1, y_in, s1)
+        let p_bu0 = vec3(c0, -y_in, s0)
+        let p_bu1 = vec3(c1, -y_in, s1)
+        let p_bc0 = vec3(c0 * r_in, -1.0, s0 * r_in)
+        let p_bc1 = vec3(c1 * r_in, -1.0, s1 * r_in)
+
+        // Top cap
+        push_triangle(mut out, top_c, up, p_tc1, up, p_tc0, up)
+        // Top bevel ring
+        push_triangle(mut out, p_tc0, bn_t0, p_tc1, bn_t1, p_tu1, bn_t1)
+        push_triangle(mut out, p_tc0, bn_t0, p_tu1, bn_t1, p_tu0, bn_t0)
+        // Side barrel
+        push_triangle(mut out, p_tu0, rn0, p_tu1, rn1, p_bu1, rn1)
+        push_triangle(mut out, p_tu0, rn0, p_bu1, rn1, p_bu0, rn0)
+        // Bottom bevel ring
+        push_triangle(mut out, p_bu0, bn_b0, p_bu1, bn_b1, p_bc1, bn_b1)
+        push_triangle(mut out, p_bu0, bn_b0, p_bc1, bn_b1, p_bc0, bn_b0)
+        // Bottom cap
+        push_triangle(mut out, bot_c, dn, p_bc0, dn, p_bc1, dn)
+    }
+    out
+}
+
+/// Build an architectural wedge/ramp spanning `[-1, 1]^3` (high wall at `z = -1`, sloping down to `z = +1`).
+pub fn build_beveled_ramp() -> Vec<Vertex> {
+    let out: Vec<Vertex> = []
+    let p_flb = vec3(-1.0, -1.0, 1.0)
+    let p_frb = vec3(1.0, -1.0, 1.0)
+    let p_blb = vec3(-1.0, -1.0, -1.0)
+    let p_brb = vec3(1.0, -1.0, -1.0)
+    let p_blt = vec3(-1.0, 1.0, -1.0)
+    let p_brt = vec3(1.0, 1.0, -1.0)
+
+    // Bottom face (-Y)
+    let n_bot = vec3(0.0, -1.0, 0.0)
+    push_triangle(mut out, p_blb, n_bot, p_brb, n_bot, p_frb, n_bot)
+    push_triangle(mut out, p_blb, n_bot, p_frb, n_bot, p_flb, n_bot)
+    // Back vertical wall (-Z)
+    let n_back = vec3(0.0, 0.0, -1.0)
+    push_triangle(mut out, p_brb, n_back, p_blb, n_back, p_blt, n_back)
+    push_triangle(mut out, p_brb, n_back, p_blt, n_back, p_brt, n_back)
+    // Sloped ramp deck (+Y/+Z)
+    let n_slope = vec3(0.0, 1.0, 1.0).normalize()
+    push_triangle(mut out, p_flb, n_slope, p_frb, n_slope, p_brt, n_slope)
+    push_triangle(mut out, p_flb, n_slope, p_brt, n_slope, p_blt, n_slope)
+    // Left cheek (-X)
+    let n_left = vec3(-1.0, 0.0, 0.0)
+    push_triangle(mut out, p_blb, n_left, p_flb, n_left, p_blt, n_left)
+    // Right cheek (+X)
+    let n_right = vec3(1.0, 0.0, 0.0)
+    push_triangle(mut out, p_frb, n_right, p_brb, n_right, p_brt, n_right)
+    out
+}
+
+/// Build a sleek beveled architectural panel (`[-1, 1]^3`, refined chamfer for plates and bridge decks).
+pub fn build_beveled_panel() -> Vec<Vertex> {
+    build_chamfered_unit_box(0.06)
 }
 
 /// Build a smooth high-resolution UV sphere of radius `1.0` for studio kinetic impactors and gizmos.

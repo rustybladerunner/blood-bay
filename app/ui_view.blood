@@ -52,7 +52,9 @@ pub enum Msg {
     ResetCamera
     OrbitDrag { dx: f32, dy: f32, pan: bool }
     ZoomWheel(f32)
+    ViewportPress
     ViewportClick { u: f32, v: f32 }
+    ViewportRelease { u: f32, v: f32 }
     PinCenter
     ClearPin
     SetCategory(DefectCategory)
@@ -85,6 +87,8 @@ pub struct UiState {
     pub pin: DefectPin = DefectPin {}
     pub category: DefectCategory = .Normals
     pub note: str = "Tighten chamfer bevel on crimson encoder"
+    pub note_user_edited: bool = false
+    pub drag_moved: bool = false
     pub watch_dir: str = "examples/studio_assets"
     pub reload_count: u64 = 0
     pub last_reload_ms: f32 = 0.0
@@ -356,10 +360,21 @@ priv fn draw_viewport(s: UiState, mut v: ui.View<Msg>) {
             match ev.kind {
                 .Wheel { dy, .. } => .Send(.ZoomWheel(dy))
                 .Down { button, .. } => {
+                    let u = std.f32.clamp((ev.x - ev.rect.x) / std.f32.max(ev.rect.w, 1.0), 0.0, 1.0)
+                    let vv = std.f32.clamp((ev.y - ev.rect.y) / std.f32.max(ev.rect.h, 1.0), 0.0, 1.0)
                     if pin_mode || button == .Right {
+                        .Send(.ViewportClick { u, v: vv })
+                    } else if button == .Left {
+                        .Send(.ViewportPress)
+                    } else {
+                        .Pass
+                    }
+                }
+                .Up { button, .. } => {
+                    if button == .Left && !pin_mode {
                         let u = std.f32.clamp((ev.x - ev.rect.x) / std.f32.max(ev.rect.w, 1.0), 0.0, 1.0)
                         let vv = std.f32.clamp((ev.y - ev.rect.y) / std.f32.max(ev.rect.h, 1.0), 0.0, 1.0)
-                        .Send(.ViewportClick { u, v: vv })
+                        .Send(.ViewportRelease { u, v: vv })
                     } else {
                         .Pass
                     }
@@ -476,18 +491,24 @@ priv fn draw_inspector_rail(s: UiState, mut v: ui.View<Msg>) {
 
         hairline_h(mut v, "rail_div_1", p)
 
-        // 2. 3D Defect Pin architectural section
-        v.col("pin_sec", ui.Box { w: .Fill, h: .Hug, gap: 7.0, pad: ui.Insets.xy(16.0, 14.0) }) { mut v =>
-            v.row("pc_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                section_label(mut v, "pc_lbl", "3D DEFECT PIN", p)
+        // 2. 3D Defect Pin & Selected Part architectural section
+        v.col("pin_sec", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+            v.row("pc_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                section_label(mut v, "pc_lbl", "3D PART & DEFECT PIN", p)
                 v.spacer("pc_sp", .Fill, .Hug)
-                let pin_dot_st = v.style(ui.Style { bg: .Some(if s.pin.active { p.accent } else { p.subtle }), radius: 3.5 })
-                v.rect("pin_dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: pin_dot_st })
+                if s.pin.active && !s.pin.part_id.is_empty() {
+                    v.row("part_chip", ui.Box { w: .Hug, h: .Fixed(19.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: chip_accent_st }) { mut v =>
+                        v.text("part_t", s.pin.part_id, chip_txt_st)
+                    }
+                } else {
+                    let pin_dot_st = v.style(ui.Style { bg: .Some(if s.pin.active { p.accent } else { p.subtle }), radius: 3.5 })
+                    v.rect("pin_dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: pin_dot_st })
+                }
             }
             let pos_txt = if s.pin.active {
                 "XYZ  (${fmt_fixed(s.pin.world_pos.x, 3)}, ${fmt_fixed(s.pin.world_pos.y, 3)}, ${fmt_fixed(s.pin.world_pos.z, 3)})"
             } else {
-                "XYZ  Right-click viewport or Pin Surface"
+                "XYZ  Click any part or Pin Surface"
             }
             let nrm_txt = if s.pin.active {
                 "NRM  (${fmt_fixed(s.pin.surface_normal.x, 2)}, ${fmt_fixed(s.pin.surface_normal.y, 2)}, ${fmt_fixed(s.pin.surface_normal.z, 2)})"
@@ -710,6 +731,9 @@ pub fn update_blood_bay(mut s: UiState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             s.scene_dirty = true
         }
         .OrbitDrag { dx, dy, pan } => {
+            if std.f32.abs(dx) > 1.5 || std.f32.abs(dy) > 1.5 {
+                s.drag_moved = true
+            }
             if pan { s.camera.pan(dx, dy) } else { s.camera.orbit(dx * 0.0085, dy * 0.0075) }
             s.scene_dirty = true
         }
@@ -717,16 +741,26 @@ pub fn update_blood_bay(mut s: UiState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
             s.camera.zoom(lines)
             s.scene_dirty = true
         }
+        .ViewportPress => {
+            s.drag_moved = false
+        }
         .ViewportClick { u, v } => {
             s.pending_pin_uv = .Some((u, v))
             s.scene_dirty = true
+        }
+        .ViewportRelease { u, v } => {
+            if !s.drag_moved {
+                s.pending_pin_uv = .Some((u, v))
+                s.scene_dirty = true
+            }
+            s.drag_moved = false
         }
         .PinCenter => {
             s.pending_pin_center = true
             s.scene_dirty = true
         }
         .ClearPin => {
-            s.pin.active = false
+            s.pin = DefectPin {}
             s.scene_dirty = true
         }
         .SetCategory(cat) => {
@@ -734,6 +768,7 @@ pub fn update_blood_bay(mut s: UiState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         }
         .SetNote(txt) => {
             s.note = move txt
+            s.note_user_edited = true
         }
         .SendToAgent => {
             s.pending_send = true

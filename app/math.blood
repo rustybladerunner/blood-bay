@@ -107,6 +107,26 @@ pub fn Quat.rotate_vec3(q: Quat, v: Vec3) -> Vec3 {
     v.add(t.scale(q.w)).add(qv.cross(t))
 }
 
+pub fn Quat.mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    }.normalize()
+}
+
+/// Build a unit quaternion from intrinsic XYZ Euler angles in degrees.
+pub fn Quat.from_euler_deg(rx_deg: f32, ry_deg: f32, rz_deg: f32) -> Quat {
+    let (sx, cx) = (rx_deg * DEG_TO_RAD * 0.5).sin_cos()
+    let (sy, cy) = (ry_deg * DEG_TO_RAD * 0.5).sin_cos()
+    let (sz, cz) = (rz_deg * DEG_TO_RAD * 0.5).sin_cos()
+    let qx = Quat { x: sx, y: 0.0, z: 0.0, w: cx }
+    let qy = Quat { x: 0.0, y: sy, z: 0.0, w: cy }
+    let qz = Quat { x: 0.0, y: 0.0, z: sz, w: cz }
+    qz.mul(qy).mul(qx).normalize()
+}
+
 /// Column-major 4x4 matrix matching WGSL `mat4x4<f32>`.
 @derive(Copy, Eq)
 pub struct Mat4 {

@@ -47,10 +47,11 @@ pub fn DefectCategory.label(c: DefectCategory) -> str {
     }
 }
 
-/// Pinned 3D world-space defect anchor.
-@derive(Copy)
+/// Pinned 3D world-space defect anchor with optional clicked named part target (`part_id`).
 pub struct DefectPin {
     pub active: bool = false
+    pub part_id: str = ""
+    pub part_bounds: Aabb = Aabb.empty()
     pub world_pos: Vec3 = Vec3.zero()
     pub surface_normal: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
     pub screen_u: f32 = 0.5
@@ -99,6 +100,7 @@ pub struct FeedbackPacket {
     pub sim_active: bool
     pub mode: str
     pub category: str
+    pub part_id: Option<str>
     pub note: str
     pub camera_pose: CameraPosePacket
     pub pin: Option<PinPacket>
@@ -142,6 +144,9 @@ pub fn build_agent_prompt(
     }
     let out = "[Blood Bay Review · ${category.label()}]\n"
     out.push("Asset: $asset (sha256:${short_hash})\n")
+    if !pin.part_id.is_empty() {
+        out.push("Part: ${pin.part_id}\n")
+    }
     out.push("View: mode=${mode.slug()} frame=$frame eye=(${fmt_f32(eye.x, 2)}, ${fmt_f32(eye.y, 2)}, ${fmt_f32(eye.z, 2)}) dist=${fmt_f32(cam.distance, 2)}\n")
     out.push("$pin_line\n")
     out.push("Snapshot: $snapshot_rel\n")
@@ -188,6 +193,7 @@ pub fn make_feedback_packet(
         .None
     }
     let clean_note = if note.trim().is_empty() { "Inspect pinned defect area and refine geometry/shading." } else { note.trim() }
+    let part_opt: Option<str> = if pin.part_id.is_empty() { .None } else { .Some(pin.part_id.clone()) }
     FeedbackPacket {
         review_id
         asset: asset.clone()
@@ -199,6 +205,7 @@ pub fn make_feedback_packet(
         sim_active
         mode: mode.slug()
         category: category.label()
+        part_id: part_opt
         note: clean_note
         camera_pose: cam_pkt
         pin: pin_pkt

@@ -14,6 +14,8 @@ Drop a folder of `.glb` / `.obj` assets or inspect live `bbox3d` physics simulat
 
 ## Highlights
 
+- **Embedded MCP Physics & Part-Assembly Server (`blood-bay --mcp`, v0.2):** Built-in JSON-RPC 2.0 / MCP (`2024-11-05`) stdio server so Claude Code, Cursor, Codex, and Antigravity can build scenes part-by-part (`world_reset`, `spawn_part`, `spawn_glb`, `update_part`, `remove_part`), run deterministic 180-frame `bbox3d` physics checks mid-turn in **< 4 ms** (`step_physics`), capture 1280×720 4× MSAA Vulkan verification PNGs in **~3 ms** (`capture_snap`), and export clean binary `.glb` assets (`export_glb`).
+- **Interactive Part Picking & Highlight (`part_id`):** Click any named submesh or physics body directly in the 3D viewport to highlight its Blood Red (`#dc1f3a`) selection AABB, display its `part_id` in the inspector rail, and pre-fill the defect target into `.blood-bay/feedback.json`.
 - **Authentic Blood-Style UI (`Alabaster Studio` & `Obsidian Metal`):** Signature Blood Red (`#dc1f3a`) accents, razor-sharp `1px` architectural hairlines, floating capsule controls, and one-click Light / Dark theme switching (`D` or `--theme alabaster|obsidian`) that synchronizes both the native UI shell and the 3D GPU cyclorama stage.
 - **Hardware GPU 3D Viewport (`bgpu`):** Direct3D 12, Vulkan, and Metal via 4× MSAA offscreen rendering, 2048×2048 3×3 PCF soft shadows, Cook-Torrance GGX PBR + RGB emissive glow, anti-aliased `fwidth()` metric ground grid, barycentric **Wireframe**, **World Normals**, and **Bounds** modes.
 - **Studio Lighting Library & Floating Look-Dev Bar:** Collapsible left HDRI lighting drawer with 5 real-time studio rigs (`Soft Octabox Studio`, `Photography Studio`, `Contrasting Studio Lights`, `Broad Studio Fill`, `Noir Rim`), live **Studio bg / HDRI bg** dome switcher, **Rotate** & **Exposure** sliders, and toggleable **Reference PiP**.
@@ -32,6 +34,35 @@ Drop a folder of `.glb` / `.obj` assets or inspect live `bbox3d` physics simulat
 
 <p align="center">
   <img src="media/hero_sim.png" alt="Live 40-body bbox3d kinetic monolith demolition in Blood Bay" width="100%">
+</p>
+
+## Live MCP Physics-Verification & Part Assembly (`v0.2`)
+
+Run `blood-bay --mcp` to expose a live native `bbox3d` + `bgpu` verification server over JSON-RPC 2.0 stdio (supports both NDJSON and `Content-Length` framing). An AI agent can assemble multi-part structures mid-turn, catch real rigid-body collapses in milliseconds, repair supports, visually inspect 1280×720 4× MSAA Vulkan renders, and export the verified scene straight to binary `.glb`:
+
+<p align="center">
+  <img src="media/mcp_bridge_collapse.png" alt="MCP mid-turn physics check catching unsupported bridge collapse (max displacement 2.21 m)" width="49%">
+  <img src="media/mcp_bridge_repaired.png" alt="MCP mid-turn repair with central Blood Red cylinder pier settled to 0.0005 m" width="49%">
+</p>
+
+| MCP Verification Stage (`180` frames @ `60 Hz`) | `bbox3d` Step Time | `max_displacement` | `all_settled` | `overlapping_pairs` | Vulkan 4× MSAA Snap |
+| --- | ---: | ---: | :---: | :---: | ---: |
+| **Before (missing right & center piers)** | `3.55 ms` | `2.2053 m` (collapse) | `true` (rubble) | `[]` | `3.00 ms` |
+| **After (repaired piers + `update_part`)** | `0.78 ms` | `0.0005 m` (`< 0.01 m`) | `true` | `[]` | `2.62 ms` |
+
+```json
+{
+  "mcpServers": {
+    "blood-bay": {
+      "command": "blood-bay",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+<p align="center">
+  <img src="media/hero_part_pick.png" alt="Interactive viewport named part picking with Blood Red selection AABB and part_id feedback packet" width="100%">
 </p>
 
 ## Verified Stack (`Blood v0.0.24`, MIT / Apache-2.0)
@@ -91,6 +122,9 @@ blood build blood_bay.main -o out\blood-bay.exe
 ## CLI & Controls
 
 ```sh
+# Run embedded MCP JSON-RPC 2.0 stdio server for Claude Code / Cursor / Codex / Antigravity
+./out/blood-bay --mcp
+
 # Launch interactive review bay watching the bundled CC0 studio demo assets
 ./out/blood-bay --dir examples/studio_assets
 

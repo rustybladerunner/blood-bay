@@ -177,3 +177,144 @@ test "cli parser and ui reducer update state cleanly" {
     update_blood_bay(mut st, .SendToAgent, mut cmds)
     assert st.pending_send
 }
+
+priv fn mcp_extract_tool_text(resp_json: str) -> str {
+    let v = std.json.Value.parse(resp_json) catch { std.json.Bad { .. } => return "" }
+    let .Some(res) = v.get_view("result") else { return "" }
+    let .Some(content) = res.get_view("content") else { return "" }
+    let .Some(first) = content.at_view(0) else { return "" }
+    let .Some(txt) = first.get_view("text") else { return "" }
+    txt.as_str() ?? ""
+}
+
+test "named part raycasting populates part_id in feedback packet and prompt" {
+    provide { std.sys.Host } {
+        let synth = load_glb_file("synth_deck.glb", "examples/studio_assets/synth_deck.glb")?
+        let cam = OrbitCamera { target: vec3(0.0, 0.14, 0.08), azimuth: 0.42, elevation: 0.56, distance: 3.95 }
+        let ray = cam.ray_from_uv(0.55, 0.46, 960.0 / 616.0)
+        let named = synth.raycast_named(ray, 0.0)
+        assert named is .Some(_)
+        let .Some(nh) = named else { return }
+        assert !nh.part_id.is_empty()
+        assert nh.part_bounds.is_valid()
+
+        let pin = DefectPin {
+            active: true
+            part_id: nh.part_id.clone()
+            part_bounds: nh.part_bounds
+            world_pos: nh.hit.point
+            surface_normal: nh.hit.normal
+            screen_u: 0.55
+            screen_v: 0.46
+        }
+        let pkt = make_feedback_packet(
+            1, "examples/studio_assets/synth_deck.glb", .Glb, synth.sha256,
+            1, 0, 0.0, false, .Pbr, cam, pin, .Material,
+            "Tighten bevel highlight on picked part",
+            ".blood-bay/snapshots/review-001.png",
+        )
+        assert pkt.part_id is .Some(_)
+        assert pkt.agent_prompt.contains("Part: ${nh.part_id}")
+        let enc = std.json.encode(pkt)
+        assert enc.contains("\"part_id\":\"${nh.part_id}\"")
+    }
+}
+
+test "mcp server bridge collapse, repair, settle, and glb roundtrip" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-bay-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let session = McpSession.open(.StudioFloor)?
+
+        // 1. Handshake + tool discovery
+        let q_init = """
+        {"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}
+        """
+        let .Some(init_r) = session.handle_request_cpu(q_init) else { assert false; return }
+        assert init_r.contains("blood-bay") && init_r.contains("0.2.0")
+        let q_list = """
+        {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+        """
+        let .Some(list_r) = session.handle_request_cpu(q_list) else { assert false; return }
+        assert list_r.contains("world_reset") && list_r.contains("spawn_part") && list_r.contains("step_physics") && list_r.contains("export_glb")
+
+        // 2. Spawn an UNSUPPORTED cantilevered bridge deck (only left pier; missing right pier -> guaranteed collapse!)
+        let q_rst = """
+        {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"world_reset","arguments":{"preset":"studio_floor"}}}
+        """
+        let _ = session.handle_request_cpu(q_rst)
+        let q_p1 = """
+        {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"spawn_part","arguments":{"id":"pier_left","shape":"box","pos":[-1.8,0.8,0.0],"scale":[0.6,1.6,1.0],"material":"basalt","static":true}}}
+        """
+        let _ = session.handle_request_cpu(q_p1)
+        let q_deck = """
+        {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"spawn_part","arguments":{"id":"bridge_deck","shape":"panel","pos":[0.0,1.76,0.0],"scale":[4.6,0.32,1.1],"material":"titanium","mass":12.0}}}
+        """
+        let _ = session.handle_request_cpu(q_deck)
+        let q_load = """
+        {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"spawn_part","arguments":{"id":"keystone_load","shape":"box","pos":[1.4,2.22,0.0],"scale":[0.7,0.6,0.7],"material":"crimson","mass":8.0}}}
+        """
+        let _ = session.handle_request_cpu(q_load)
+
+        // Step 180 frames (3.0 seconds @ 60 Hz) -> catches collapse!
+        let q_step1 = """
+        {"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"step_physics","arguments":{"frames":180,"dt":0.016666668}}}
+        """
+        let .Some(step1_r) = session.handle_request_cpu(q_step1) else { assert false; return }
+        let rep1 = std.json.decode<StepPhysicsReport>(mcp_extract_tool_text(step1_r))?
+        assert rep1.frames_stepped == 180
+        assert rep1.max_displacement > 0.50
+
+        // 3. Repair: add missing right pier + center crimson arch column, reset bridge_deck & keystone_load in place via update_part
+        let q_p2 = """
+        {"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"spawn_part","arguments":{"id":"pier_right","shape":"box","pos":[1.8,0.8,0.0],"scale":[0.6,1.6,1.0],"material":"basalt","static":true}}}
+        """
+        let _ = session.handle_request_cpu(q_p2)
+        let q_pc = """
+        {"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"spawn_part","arguments":{"id":"pier_center","shape":"cylinder","pos":[0.0,0.8,0.0],"scale":[0.55,1.6,0.55],"material":"crimson","static":true}}}
+        """
+        let _ = session.handle_request_cpu(q_pc)
+        let q_u1 = """
+        {"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"update_part","arguments":{"id":"bridge_deck","pos":[0.0,1.76,0.0],"rot":[0.0,0.0,0.0]}}}
+        """
+        let _ = session.handle_request_cpu(q_u1)
+        let q_u2 = """
+        {"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"update_part","arguments":{"id":"keystone_load","pos":[1.4,2.22,0.0],"rot":[0.0,0.0,0.0]}}}
+        """
+        let _ = session.handle_request_cpu(q_u2)
+
+        // Re-step 180 frames -> rock-solid settled bridge!
+        let q_step2 = """
+        {"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"step_physics","arguments":{"frames":180,"dt":0.016666668}}}
+        """
+        let .Some(step2_r) = session.handle_request_cpu(q_step2) else { assert false; return }
+        let rep2 = std.json.decode<StepPhysicsReport>(mcp_extract_tool_text(step2_r))?
+        assert rep2.all_settled
+        assert !rep2.any_fell_below_floor
+        assert rep2.max_displacement < 0.01
+        assert rep2.overlapping_pairs.len() == 0
+
+        // 4. Export assembled bridge to binary .glb and reload it with Blood Bay's own .glb loader!
+        let out_glb = std.path.join(tmp.path(), "repaired_bridge.glb")
+        let export_req = "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"export_glb\",\"arguments\":{\"out_path\":\"${out_glb.replace("\\", "\\\\")}\"}}}"
+        let .Some(exp_r) = session.handle_request_cpu(export_req) else { assert false; return }
+        let exp_rep = std.json.decode<ExportGlbReport>(mcp_extract_tool_text(exp_r))?
+        assert exp_rep.parts_count == 5
+        assert exp_rep.bytes > 1024
+        let reloaded = load_glb_file("repaired_bridge.glb", out_glb)?
+        assert reloaded.submeshes.len() == 5
+        assert reloaded.triangle_count == exp_rep.triangles
+
+        // 5. Verify spawn_glb + remove_part live
+        let q_glb = """
+        {"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"spawn_glb","arguments":{"id":"gyro_prop","path":"examples/studio_assets/studio_gyro.glb","pos":[0.0,2.6,0.0],"scale":[0.35,0.35,0.35],"mass":2.5}}}
+        """
+        let _ = session.handle_request_cpu(q_glb)
+        assert session.world.parts.len() == 6
+        let q_rem = """
+        {"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"remove_part","arguments":{"id":"gyro_prop"}}}
+        """
+        let _ = session.handle_request_cpu(q_rem)
+        assert session.world.parts.len() == 5
+    }
+}

@@ -1,0 +1,898 @@
+/// Agentic live part-assembly and deterministic `bbox3d` physics-verification engine.
+/// Powers `blood-bay --mcp` so AI agents can spawn/update/remove named parametric & `.glb`/`.obj`
+/// parts, advance `bbox3d` physics mid-turn with rich per-body telemetry, capture 1280x720 4x MSAA
+/// Vulkan/D3D12 verification renders, and export assembled scenes to binary `.glb`.
+namespace blood_bay
+
+/// World initialization preset for `world_reset`.
+@derive(Copy, Eq, Show)
+pub enum WorldPreset { StudioFloor, EmptyVoid }
+
+pub fn WorldPreset.parse(s: str) -> WorldPreset {
+    match s {
+        "empty" | "void" | "empty_void" => .EmptyVoid
+        _ => .StudioFloor
+    }
+}
+
+pub fn WorldPreset.slug(p: WorldPreset) -> str {
+    match p {
+        .StudioFloor => "studio_floor"
+        .EmptyVoid => "empty_void"
+    }
+}
+
+/// Supported part geometry archetypes for live agentic assembly.
+@derive(Copy, Eq, Show)
+pub enum PartShape { Box, Cylinder, Sphere, Ramp, Panel, GlbMesh, ObjMesh }
+
+pub fn PartShape.parse(s: str) -> PartShape {
+    match s {
+        "cylinder" | "cyl" | "pillar" => .Cylinder
+        "sphere" | "ball" => .Sphere
+        "ramp" | "wedge" => .Ramp
+        "panel" | "beveled_panel" | "slab" | "plate" => .Panel
+        "glb" | "gltf" => .GlbMesh
+        "obj" => .ObjMesh
+        _ => .Box
+    }
+}
+
+pub fn PartShape.slug(s: PartShape) -> str {
+    match s {
+        .Box => "box"
+        .Cylinder => "cylinder"
+        .Sphere => "sphere"
+        .Ramp => "ramp"
+        .Panel => "panel"
+        .GlbMesh => "glb"
+        .ObjMesh => "obj"
+    }
+}
+
+/// Specification for creating or replacing a named part in `AssemblyWorld`.
+pub struct SpawnPartSpec {
+    pub id: str
+    pub shape: PartShape = .Box
+    pub mesh_path: str = ""
+    pub pos: Vec3 = Vec3 { x: 0.0, y: 0.5, z: 0.0 }
+    pub rot: Quat = Quat.identity()
+    pub scale: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub material: PbrMaterial = PbrMaterial.titanium()
+    pub has_custom_material: bool = false
+    pub mass: f32 = 2.0
+    pub is_static: bool = false
+}
+
+/// Partial patch specification for `update_part`.
+pub struct UpdatePartPatch {
+    pub id: str
+    pub pos: Option<Vec3> = .None
+    pub rot: Option<Quat> = .None
+    pub scale: Option<Vec3> = .None
+    pub material: Option<PbrMaterial> = .None
+    pub mass: Option<f32> = .None
+    pub is_static: Option<bool> = .None
+}
+
+/// One live named part tracked simultaneously across `bbox3d`, `bgpu`, and `.glb` export.
+pub struct AssemblyPart {
+    pub uid: u64
+    pub id: str
+    pub shape: PartShape
+    pub mesh_path: str
+    pub spawn_pos: Vec3
+    pub spawn_rot: Quat
+    pub pos: Vec3
+    pub rot: Quat
+    pub scale: Vec3
+    pub lin_vel: Vec3 = Vec3.zero()
+    pub ang_vel: Vec3 = Vec3.zero()
+    pub max_displacement: f32 = 0.0
+    pub material: PbrMaterial
+    pub has_custom_material: bool = false
+    pub mass: f32
+    pub is_static: bool
+    pub body_id: bbox3d.BodyId
+    pub shape_id: bbox3d.ShapeId
+    pub local_submeshes: Vec<SubMesh> = []
+    pub gpu_mesh_base: Option<u64> = .None
+}
+
+/// JSON-serializable quaternion (`x, y, z, w`).
+@derive(Copy, std.Json)
+pub struct JsonQuat {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub w: f32
+}
+
+/// Per-body deterministic physics telemetry emitted by `step_physics`.
+@derive(std.Json)
+pub struct BodyTelemetry {
+    pub id: str
+    pub shape: str
+    pub is_static: bool
+    pub pos: JsonVec3
+    pub rot: JsonQuat
+    pub lin_vel: JsonVec3
+    pub max_displacement: f32
+    pub settled: bool
+    pub fell_below_floor: bool
+    pub contacts_count: u64
+    pub overlapping_pairs: Vec<str>
+}
+
+/// Aggregate deterministic simulation verification report emitted by `step_physics`.
+@derive(std.Json)
+pub struct StepPhysicsReport {
+    pub frames_stepped: u64
+    pub total_frames: u64
+    pub dt: f32
+    pub sim_time_s: f32
+    pub elapsed_ms: f32
+    pub all_settled: bool
+    pub any_fell_below_floor: bool
+    pub max_displacement: f32
+    pub total_contacts: u64
+    pub overlapping_pairs: Vec<Vec<str>>
+    pub bodies: Vec<BodyTelemetry>
+}
+
+/// Camera configuration for `capture_snap`.
+@derive(Copy)
+pub struct SnapCameraSpec {
+    pub preset: u8 = 0 // 0=hero, 1=front, 2=side, 3=top, 4=iso, 5=custom
+    pub custom_cam: OrbitCamera = OrbitCamera.studio_default()
+}
+
+/// Options for `capture_snap`.
+pub struct CaptureSnapRequest {
+    pub camera: SnapCameraSpec = SnapCameraSpec {}
+    pub mode: RenderMode = .Pbr
+    pub theme: StageTheme = .Alabaster
+    pub lighting: StudioLighting = .SoftOctabox
+    pub exposure: f32 = 1.15
+    pub backdrop: BackdropKind = .StudioCyclorama
+    pub highlight_part: str = ""
+    pub out_path: str = ".blood-bay/mcp-snap.png"
+}
+
+/// Result returned by `capture_snap`.
+@derive(std.Json)
+pub struct CaptureSnapReport {
+    pub out_path: str
+    pub width: u32
+    pub height: u32
+    pub render_ms: f32
+    pub backend: str
+    pub mode: str
+    pub theme: str
+    pub parts_count: u64
+}
+
+/// Result returned by `export_glb`.
+@derive(std.Json)
+pub struct ExportGlbReport {
+    pub out_path: str
+    pub bytes: u64
+    pub parts_count: u64
+    pub triangles: u64
+}
+
+/// Stateful live assembly + `bbox3d` world manipulated via MCP tools.
+pub struct AssemblyWorld {
+    pub preset: WorldPreset = .StudioFloor
+    pub has_floor: bool = true
+    pub world: bbox3d.World
+    pub parts: Vec<AssemblyPart> = []
+    pub next_uid: u64 = 1
+    pub total_frames: u64 = 0
+    pub sim_time_s: f32 = 0.0
+    pub gpu_warmed: bool = false
+}
+
+priv fn round4(v: f32) -> f32 {
+    std.f32.round(v * 10000.0) / 10000.0
+}
+
+priv fn make_json_vec3(v: Vec3) -> JsonVec3 {
+    JsonVec3 { x: round4(v.x), y: round4(v.y), z: round4(v.z) }
+}
+
+priv fn make_json_quat(q: Quat) -> JsonQuat {
+    let n = q.normalize()
+    JsonQuat { x: round4(n.x), y: round4(n.y), z: round4(n.z), w: round4(n.w) }
+}
+
+priv fn build_world(preset: WorldPreset) -> bbox3d.World fails { bbox3d.WorldError } {
+    let w = bbox3d.World.new(bbox3d.WorldDef {
+        gravity: bbox3d.Vec3.new(0.0, -9.81, 0.0)
+        enable_sleep: true
+        enable_continuous: true
+    })?
+    if preset == .StudioFloor {
+        let ground = w.create_body(bbox3d.BodyDef {
+            body_type: .Static
+            position: bbox3d.Pos.new(0.0, -2.0, 0.0)
+            user_data: 0u64
+        })?
+        let _ = w.create_hull(
+            ground,
+            bbox3d.ShapeDef {
+                material: bbox3d.SurfaceMaterial { friction: 0.78, restitution: 0.06 }
+                user_data: 0u64
+            },
+            bbox3d.Hull.from_box(50.0, 2.0, 50.0),
+        )?
+    }
+    w
+}
+
+/// Construct a new `AssemblyWorld` initialized with `preset`.
+pub fn AssemblyWorld.open(preset: WorldPreset = .StudioFloor) -> AssemblyWorld fails { bbox3d.WorldError } {
+    let world = build_world(preset)?
+    AssemblyWorld {
+        preset
+        has_floor: preset == .StudioFloor
+        world: move world
+    }
+}
+
+/// Reset the assembly world to a clean studio floor or empty void.
+pub fn AssemblyWorld.reset(mut aw: AssemblyWorld, preset: WorldPreset) fails { bbox3d.WorldError } {
+    aw.world = build_world(preset)?
+    aw.preset = preset
+    aw.has_floor = preset == .StudioFloor
+    aw.parts.clear()
+    aw.next_uid = 1
+    aw.total_frames = 0
+    aw.sim_time_s = 0.0
+}
+
+priv fn estimate_volume(shape: PartShape, scale: Vec3, submeshes: [SubMesh]) -> f32 {
+    let sx = std.f32.max(std.f32.abs(scale.x), 0.02)
+    let sy = std.f32.max(std.f32.abs(scale.y), 0.02)
+    let sz = std.f32.max(std.f32.abs(scale.z), 0.02)
+    match shape {
+        .Box | .Panel => sx * sy * sz
+        .Ramp => 0.5 * sx * sy * sz
+        .Cylinder => PI * (sx * 0.5) * (sx * 0.5) * sy
+        .Sphere => (4.0 / 3.0) * PI * (sx * 0.5) * (sx * 0.5) * (sx * 0.5)
+        .GlbMesh | .ObjMesh => {
+            let b = Aabb.empty()
+            for sub in submeshes {
+                b.include(sub.local_bounds.min)
+                b.include(sub.local_bounds.max)
+            }
+            if b.is_valid() {
+                let sz_b = b.max.sub(b.min)
+                std.f32.max(sz_b.x * sx * sz_b.y * sy * sz_b.z * sz, 0.05)
+            } else {
+                sx * sy * sz
+            }
+        }
+    }
+}
+
+priv fn build_ramp_hull(hx: f32, hy: f32, hz: f32) -> bbox3d.Hull {
+    let pts: Vec<bbox3d.Vec3> = [
+        bbox3d.Vec3.new(-hx, -hy, hz),
+        bbox3d.Vec3.new(hx, -hy, hz),
+        bbox3d.Vec3.new(-hx, -hy, -hz),
+        bbox3d.Vec3.new(hx, -hy, -hz),
+        bbox3d.Vec3.new(-hx, hy, -hz),
+        bbox3d.Vec3.new(hx, hy, -hz),
+    ]
+    bbox3d.Hull.from_points(pts.view_of(), 16) ?? bbox3d.Hull.from_box(hx, hy, hz)
+}
+
+priv fn build_mesh_hull(submeshes: [SubMesh], scale: Vec3) -> bbox3d.Hull {
+    let pts: Vec<bbox3d.Vec3> = []
+    let b = Aabb.empty()
+    for sub in submeshes {
+        let m = Mat4.from_trs(sub.base_translation, sub.base_rotation, sub.base_scale)
+        let n = sub.vertices.len()
+        let step: u64 = if n > 96 { n / 96 } else { 1 }
+        let i: u64 = 0
+        while i < n {
+            let v = sub.vertices[i]
+            let p = m.transform_point(vec3(v.px, v.py, v.pz))
+            let sp = vec3(p.x * scale.x, p.y * scale.y, p.z * scale.z)
+            b.include(sp)
+            pts.push(bbox3d.Vec3.new(sp.x, sp.y, sp.z))
+            i += step
+        }
+    }
+    if pts.len() >= 4 {
+        if bbox3d.Hull.from_points(pts.view_of(), 48) is .Some(h) {
+            return h
+        }
+    }
+    if b.is_valid() {
+        let hs = b.max.sub(b.min).scale(0.5)
+        let ctr = b.center()
+        return bbox3d.Hull.from_offset_box(
+            std.f32.max(hs.x, 0.02),
+            std.f32.max(hs.y, 0.02),
+            std.f32.max(hs.z, 0.02),
+            bbox3d.Vec3.new(ctr.x, ctr.y, ctr.z),
+        )
+    }
+    bbox3d.Hull.from_box(0.5, 0.5, 0.5)
+}
+
+priv fn create_physics_body(
+    mut world: bbox3d.World,
+    uid: u64,
+    shape: PartShape,
+    pos: Vec3,
+    rot: Quat,
+    scale: Vec3,
+    mass: f32,
+    is_static: bool,
+    submeshes: [SubMesh],
+) -> (bbox3d.BodyId, bbox3d.ShapeId) fails { bbox3d.WorldError } {
+    let qn = rot.normalize()
+    let btype: bbox3d.BodyType = if is_static { .Static } else { .Dynamic }
+    let body_id = world.create_body(bbox3d.BodyDef {
+        body_type: btype
+        position: bbox3d.Pos.new(pos.x, pos.y, pos.z)
+        rotation: bbox3d.Quat { v: bbox3d.Vec3.new(qn.x, qn.y, qn.z), s: qn.w }
+        linear_damping: 0.06
+        angular_damping: 0.08
+        user_data: uid
+    })?
+
+    let vol = estimate_volume(shape, scale, submeshes)
+    let density = if is_static { 0.0 } else { std.f32.clamp(std.f32.max(mass, 0.05) / vol, 0.05, 500.0) }
+    let sdef = bbox3d.ShapeDef {
+        density
+        material: bbox3d.SurfaceMaterial { friction: 0.72, restitution: 0.08 }
+        user_data: uid
+    }
+
+    let sx = std.f32.max(std.f32.abs(scale.x), 0.02)
+    let sy = std.f32.max(std.f32.abs(scale.y), 0.02)
+    let sz = std.f32.max(std.f32.abs(scale.z), 0.02)
+
+    let shape_id = match shape {
+        .Box | .Panel => world.create_hull(body_id, sdef, bbox3d.Hull.from_box(sx * 0.5, sy * 0.5, sz * 0.5))?
+        .Ramp => world.create_hull(body_id, sdef, build_ramp_hull(sx * 0.5, sy * 0.5, sz * 0.5))?
+        .Cylinder => {
+            let h = bbox3d.Hull.from_cylinder(sy, sx * 0.5, -sy * 0.5, 20) ?? bbox3d.Hull.from_box(sx * 0.5, sy * 0.5, sz * 0.5)
+            world.create_hull(body_id, sdef, h)?
+        }
+        .Sphere => world.create_sphere(body_id, sdef, bbox3d.Sphere { center: bbox3d.Vec3.ZERO, radius: sx * 0.5 })?
+        .GlbMesh | .ObjMesh => world.create_hull(body_id, sdef, build_mesh_hull(submeshes, scale))?
+    }
+    (body_id, shape_id)
+}
+
+priv fn wake_all_dynamic(mut aw: AssemblyWorld) fails { bbox3d.WorldError } {
+    for p in aw.parts {
+        if !p.is_static {
+            aw.world.set_awake(p.body_id, true)?
+        }
+    }
+}
+
+priv fn find_part_idx(parts: [AssemblyPart], id: str) -> Option<u64> {
+    for i in 0..parts.len() {
+        if parts[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_part_id_by_uid(parts: [AssemblyPart], uid: u64) -> Option<str> {
+    for p in parts {
+        if p.uid == uid { return .Some(p.id.clone()) }
+    }
+    .None
+}
+
+/// Remove a named part by ID; returns `true` if removed.
+pub fn AssemblyWorld.remove_part(mut aw: AssemblyWorld, id: str) -> bool fails { bbox3d.WorldError } {
+    let .Some(idx) = find_part_idx(aw.parts.view_of(), id) else { return false }
+    let bid = aw.parts[idx].body_id
+    aw.world.destroy_body(bid)?
+    let rebuilt: Vec<AssemblyPart> = Vec.with_capacity(aw.parts.len() - 1)
+    let i: u64 = 0
+    while aw.parts.len() > 0 {
+        let cur = aw.parts.pop() catch { NotFound {} => break }
+        rebuilt.push(move cur)
+        i += 1
+    }
+    // Restore original order without removed index
+    let k: u64 = 0
+    while rebuilt.len() > 0 {
+        let item = rebuilt.pop() catch { NotFound {} => break }
+        if k != idx {
+            aw.parts.push(move item)
+        }
+        k += 1
+    }
+    wake_all_dynamic(mut aw)?
+    true
+}
+
+/// Spawn (or atomically replace by `id`) a parametric or `.glb`/`.obj` part in `AssemblyWorld`.
+pub fn AssemblyWorld.spawn_part(mut aw: AssemblyWorld, spec: SpawnPartSpec) needs { std.sys.Fs } fails { AssetError, bbox3d.WorldError, std.sys.IoError } {
+    if spec.id.trim().is_empty() {
+        fail AssetError { message: "part id cannot be empty" }
+    }
+    // If a part with this ID already exists, replace it cleanly.
+    if find_part_idx(aw.parts.view_of(), spec.id).is_some() {
+        let _ = aw.remove_part(spec.id)?
+    }
+
+    let submeshes: Vec<SubMesh> = []
+    if spec.shape == .GlbMesh || spec.shape == .ObjMesh {
+        if spec.mesh_path.trim().is_empty() {
+            fail AssetError { message: "mesh_path is required for glb/obj parts" }
+        }
+        let loaded = if spec.shape == .GlbMesh {
+            load_glb_file(spec.id, spec.mesh_path)?
+        } else {
+            load_obj_file(spec.id, spec.mesh_path)?
+        }
+        for sub in loaded.submeshes {
+            submeshes.push(sub.clone())
+        }
+    }
+
+    let uid = aw.next_uid
+    aw.next_uid += 1
+    let (body_id, shape_id) = create_physics_body(
+        mut aw.world,
+        uid,
+        spec.shape,
+        spec.pos,
+        spec.rot,
+        spec.scale,
+        spec.mass,
+        spec.is_static,
+        submeshes.view_of(),
+    )?
+
+    aw.parts.push(AssemblyPart {
+        uid
+        id: spec.id.clone()
+        shape: spec.shape
+        mesh_path: spec.mesh_path.clone()
+        spawn_pos: spec.pos
+        spawn_rot: spec.rot.normalize()
+        pos: spec.pos
+        rot: spec.rot.normalize()
+        scale: spec.scale
+        material: spec.material
+        has_custom_material: spec.has_custom_material
+        mass: spec.mass
+        is_static: spec.is_static
+        body_id
+        shape_id
+        local_submeshes: move submeshes
+    })
+    wake_all_dynamic(mut aw)?
+}
+
+/// Update transform, scale, material, mass, or static flag of an existing named part live.
+pub fn AssemblyWorld.update_part(mut aw: AssemblyWorld, patch: UpdatePartPatch) fails { AssetError, bbox3d.WorldError } {
+    let .Some(idx) = find_part_idx(aw.parts.view_of(), patch.id) else {
+        fail AssetError { message: "part '${patch.id}' not found" }
+    }
+    let old_bid = aw.parts[idx].body_id
+    aw.world.destroy_body(old_bid)?
+
+    let new_pos = patch.pos ?? aw.parts[idx].pos
+    let new_rot = (patch.rot ?? aw.parts[idx].rot).normalize()
+    let new_scale = patch.scale ?? aw.parts[idx].scale
+    let new_mass = patch.mass ?? aw.parts[idx].mass
+    let new_static = patch.is_static ?? aw.parts[idx].is_static
+    if patch.material is .Some(m) {
+        aw.parts[idx].material = m
+        aw.parts[idx].has_custom_material = true
+    }
+
+    let uid = aw.parts[idx].uid
+    let shape = aw.parts[idx].shape
+    let (body_id, shape_id) = create_physics_body(
+        mut aw.world,
+        uid,
+        shape,
+        new_pos,
+        new_rot,
+        new_scale,
+        new_mass,
+        new_static,
+        aw.parts[idx].local_submeshes.view_of(),
+    )?
+
+    aw.parts[idx].spawn_pos = new_pos
+    aw.parts[idx].spawn_rot = new_rot
+    aw.parts[idx].pos = new_pos
+    aw.parts[idx].rot = new_rot
+    aw.parts[idx].scale = new_scale
+    aw.parts[idx].lin_vel = Vec3.zero()
+    aw.parts[idx].ang_vel = Vec3.zero()
+    aw.parts[idx].max_displacement = 0.0
+    aw.parts[idx].mass = new_mass
+    aw.parts[idx].is_static = new_static
+    aw.parts[idx].body_id = body_id
+    aw.parts[idx].shape_id = shape_id
+
+    // Reset displacement baseline for remaining parts too so a repair re-step measures clean post-edit stability.
+    for p in mut aw.parts {
+        p.spawn_pos = p.pos
+        p.spawn_rot = p.rot
+        p.max_displacement = 0.0
+    }
+    wake_all_dynamic(mut aw)?
+}
+
+priv fn contains_str(xs: [str], needle: str) -> bool {
+    for x in xs { if x == needle { return true } }
+    false
+}
+
+priv fn contains_pair(pairs: [Vec<str>], a: str, b: str) -> bool {
+    for pair in pairs {
+        if pair.len() == 2 {
+            if (pair[0] == a && pair[1] == b) || (pair[0] == b && pair[1] == a) { return true }
+        }
+    }
+    false
+}
+
+/// Advance deterministic `bbox3d` physics `frames` steps of `dt` seconds (4 substeps/frame)
+/// and return exact per-body telemetry including displacement, settle status, floor fall, and overlaps.
+pub fn AssemblyWorld.step_physics(mut aw: AssemblyWorld, frames: u64, dt: f32) -> StepPhysicsReport fails { bbox3d.WorldError } {
+    let t0 = std.perf.now_ns()
+    let step_dt = std.f32.clamp(dt, 0.001, 0.05)
+    let count = std.num.clamp(frames, 1u64, 3600u64)
+
+    // Record displacement baseline right at the start of this verification window.
+    for p in mut aw.parts {
+        p.spawn_pos = p.pos
+        p.spawn_rot = p.rot
+        p.max_displacement = 0.0
+    }
+
+    for _ in 0..count {
+        aw.world.step(step_dt, 4)?
+        aw.total_frames += 1
+        aw.sim_time_s += step_dt
+        for p in mut aw.parts {
+            let bp = aw.world.body_position(p.body_id)?
+            let bq = aw.world.body_rotation(p.body_id)?
+            let lv = aw.world.body_linear_velocity(p.body_id)?
+            let av = aw.world.body_angular_velocity(p.body_id)?
+            p.pos = vec3(bp.x, bp.y, bp.z)
+            p.rot = Quat { x: bq.v.x, y: bq.v.y, z: bq.v.z, w: bq.s }.normalize()
+            p.lin_vel = vec3(lv.x, lv.y, lv.z)
+            p.ang_vel = vec3(av.x, av.y, av.z)
+            let disp = p.pos.sub(p.spawn_pos).length()
+            if disp > p.max_displacement { p.max_displacement = disp }
+        }
+    }
+
+    let elapsed_ms = ((std.perf.now_ns() - t0).to_f64() / 1_000_000.0).to_f32()
+    let bodies_out: Vec<BodyTelemetry> = Vec.with_capacity(aw.parts.len())
+    let global_overlaps: Vec<Vec<str>> = []
+    let all_settled = true
+    let any_fell = false
+    let max_disp: f32 = 0.0
+    let total_contacts: u64 = 0
+
+    for i in 0..aw.parts.len() {
+        let p = aw.parts[i]
+        let awake = aw.world.is_body_awake(p.body_id)?
+        let fell = if aw.has_floor { p.pos.y < -0.20 } else { p.pos.y < -5.0 }
+        let speed = p.lin_vel.length()
+        let ang_speed = p.ang_vel.length()
+        let settled = if p.is_static {
+            true
+        } else {
+            !fell && (!awake || (speed < 0.04 && ang_speed < 0.06))
+        }
+
+        let c_list = aw.world.body_contacts(p.body_id)?
+        let c_count: u64 = 0
+        let part_overlaps: Vec<str> = []
+        for ci in c_list {
+            let manifolds = aw.world.contact_manifolds(ci.id)?
+            let touching = false
+            let penetrating = false
+            for m in manifolds {
+                if m.point_count > 0 {
+                    touching = true
+                    let pc = std.num.min(m.point_count, 4).to_u64()
+                    for pi in 0..pc {
+                        if m.points[pi].separation < -0.015 {
+                            penetrating = true
+                        }
+                    }
+                }
+            }
+            if touching {
+                c_count += 1
+            }
+            if penetrating {
+                let ba = aw.world.shape_body(ci.shape_a)?
+                let bb = aw.world.shape_body(ci.shape_b)?
+                let ua = aw.world.body_user_data(ba)?
+                let ub = aw.world.body_user_data(bb)?
+                let other_uid = if ua == p.uid { ub } else { ua }
+                if other_uid > 0 {
+                    if find_part_id_by_uid(aw.parts.view_of(), other_uid) is .Some(other_id) {
+                        if !contains_str(part_overlaps.view_of(), other_id) {
+                            part_overlaps.push(other_id.clone())
+                        }
+                        if !contains_pair(global_overlaps.view_of(), p.id, other_id) {
+                            let pair: Vec<str> = [p.id.clone(), other_id]
+                            global_overlaps.push(move pair)
+                        }
+                    }
+                }
+            }
+        }
+
+        if !settled { all_settled = false }
+        if fell { any_fell = true }
+        if p.max_displacement > max_disp { max_disp = p.max_displacement }
+        total_contacts += c_count
+
+        bodies_out.push(BodyTelemetry {
+            id: p.id.clone()
+            shape: p.shape.slug()
+            is_static: p.is_static
+            pos: make_json_vec3(p.pos)
+            rot: make_json_quat(p.rot)
+            lin_vel: make_json_vec3(p.lin_vel)
+            max_displacement: round4(p.max_displacement)
+            settled
+            fell_below_floor: fell
+            contacts_count: c_count
+            overlapping_pairs: move part_overlaps
+        })
+    }
+
+    StepPhysicsReport {
+        frames_stepped: count
+        total_frames: aw.total_frames
+        dt: step_dt
+        sim_time_s: round4(aw.sim_time_s)
+        elapsed_ms: round4(elapsed_ms)
+        all_settled
+        any_fell_below_floor: any_fell
+        max_displacement: round4(max_disp)
+        total_contacts
+        overlapping_pairs: move global_overlaps
+        bodies: move bodies_out
+    }
+}
+
+/// Compute tight world-space bounding box of one part in `AssemblyWorld`.
+pub fn part_world_bounds(p: AssemblyPart) -> Aabb {
+    let b = Aabb.empty()
+    if p.shape == .GlbMesh || p.shape == .ObjMesh {
+        let root = Mat4.from_trs(p.pos, p.rot, p.scale)
+        for sub in p.local_submeshes {
+            let m = root.mul(Mat4.from_trs(sub.base_translation, sub.base_rotation, sub.base_scale))
+            b.include(m.transform_point(sub.local_bounds.min))
+            b.include(m.transform_point(sub.local_bounds.max))
+        }
+    } else {
+        let m = Mat4.from_trs(p.pos, p.rot, p.scale.scale(0.5))
+        for sx in [-1.0f32, 1.0] {
+            for sy in [-1.0f32, 1.0] {
+                for sz in [-1.0f32, 1.0] {
+                    b.include(m.transform_point(vec3(sx, sy, sz)))
+                }
+            }
+        }
+    }
+    b
+}
+
+/// Compute tight world AABB across all parts in `AssemblyWorld`.
+pub fn AssemblyWorld.scene_bounds(aw: AssemblyWorld) -> Aabb {
+    let b = Aabb.empty()
+    for p in aw.parts {
+        let pb = part_world_bounds(p)
+        if pb.is_valid() {
+            b.include(pb.min)
+            b.include(pb.max)
+        }
+    }
+    if !b.is_valid() {
+        return Aabb { min: vec3(-1.5, 0.0, -1.5), max: vec3(1.5, 2.0, 1.5) }
+    }
+    b
+}
+
+/// Ensure all custom `.glb`/`.obj` parts are uploaded to `renderer` and build GPU draw instances + highlight lines.
+pub fn AssemblyWorld.build_draws(
+    mut aw: AssemblyWorld,
+    mut renderer: StudioRenderer,
+    mode: RenderMode,
+    highlight_part: str,
+) -> (Vec<DrawInstance>, Vec<LineVertex>, Aabb) needs { bgpu.Gpu, std.Log } {
+    let draws: Vec<DrawInstance> = []
+    let lines: Vec<LineVertex> = []
+    let bounds = aw.scene_bounds()
+
+    // First ensure any dynamically spawned .glb/.obj meshes have GPU vertex buffers.
+    for p in mut aw.parts {
+        if (p.shape == .GlbMesh || p.shape == .ObjMesh) && p.gpu_mesh_base is .None {
+            let first_idx: u64 = 0
+            for si in 0..p.local_submeshes.len() {
+                let h = renderer.upload_vertices("${p.id}_$si", p.local_submeshes[si].vertices.view_of())
+                if si == 0 { first_idx = h }
+            }
+            p.gpu_mesh_base = .Some(first_idx)
+        }
+    }
+
+    for p in aw.parts {
+        if p.shape == .GlbMesh || p.shape == .ObjMesh {
+            if p.gpu_mesh_base is .Some(base) {
+                let root = Mat4.from_trs(p.pos, p.rot, p.scale)
+                for si in 0..p.local_submeshes.len() {
+                    let sub = p.local_submeshes[si]
+                    let model = root.mul(Mat4.from_trs(sub.base_translation, sub.base_rotation, sub.base_scale))
+                    let mat = if p.has_custom_material { p.material } else { sub.material }
+                    draws.push(DrawInstance { mesh_idx: base + si, model, material: mat })
+                }
+            }
+        } else {
+            let mesh_idx = match p.shape {
+                .Box => renderer.chamfer_box_mesh
+                .Sphere => renderer.sphere_mesh
+                .Cylinder => renderer.cylinder_mesh
+                .Ramp => renderer.ramp_mesh
+                .Panel => renderer.panel_mesh
+                .GlbMesh | .ObjMesh => renderer.chamfer_box_mesh
+            }
+            let model = Mat4.from_trs(p.pos, p.rot, p.scale.scale(0.5))
+            draws.push(DrawInstance { mesh_idx, model, material: p.material })
+        }
+
+        let pb = part_world_bounds(p)
+        if !highlight_part.is_empty() && p.id == highlight_part {
+            push_aabb_lines(mut lines, pb, 0.863, 0.122, 0.227, 1.0)
+        } else if mode == .Bounds {
+            push_aabb_lines(mut lines, pb, 0.25, 0.72, 0.96, 0.70)
+        }
+    }
+
+    if mode == .Bounds {
+        push_aabb_lines(mut lines, bounds, 0.98, 0.74, 0.18, 0.95)
+    }
+    (move draws, move lines, bounds)
+}
+
+/// Resolve a camera preset (`hero`, `front`, `side`, `top`, `iso`, or custom) framed neatly around `bounds`.
+pub fn resolve_snap_camera(spec: SnapCameraSpec, bounds: Aabb) -> OrbitCamera {
+    if spec.preset == 5u8 {
+        return spec.custom_cam
+    }
+    let cam = OrbitCamera.studio_default()
+    cam.frame_bounds(bounds)
+    cam.distance = std.f32.max(cam.distance * 1.10, 2.8)
+    match spec.preset {
+        1u8 => { cam.azimuth = 0.0; cam.elevation = 0.22 }
+        2u8 => { cam.azimuth = 1.5708; cam.elevation = 0.22 }
+        3u8 => { cam.azimuth = 0.0; cam.elevation = 1.38 }
+        4u8 => { cam.azimuth = 0.7854; cam.elevation = 0.56 }
+        _ => { cam.azimuth = 0.46; cam.elevation = 0.34 }
+    }
+    cam
+}
+
+/// Render a clean 1280x720 4x MSAA hardware GPU verification PNG of the assembled world.
+pub fn AssemblyWorld.capture_snap(
+    mut aw: AssemblyWorld,
+    mut renderer: StudioRenderer,
+    req: CaptureSnapRequest,
+) -> CaptureSnapReport needs { bgpu.Gpu, std.Log, std.sys.Fs } fails { AssetError, bgpu.Error, std.sys.IoError } {
+    let (draws, lines, bounds) = aw.build_draws(mut renderer, req.mode, req.highlight_part)
+    let cam = resolve_snap_camera(req.camera, bounds)
+    let render_req = RenderRequest {
+        target: .Main
+        camera: cam
+        mode: req.mode
+        lighting: req.lighting
+        exposure: req.exposure
+        backdrop: req.backdrop
+        stage: req.theme
+        time_s: aw.sim_time_s
+        scene_bounds: bounds
+    }
+
+    if !aw.gpu_warmed {
+        let _ = renderer.render_frame(render_req, draws.view_of(), lines.view_of())?
+        aw.gpu_warmed = true
+    }
+
+    let t0 = std.perf.now_ns()
+    let px = renderer.render_frame(render_req, draws.view_of(), lines.view_of())?
+    let render_ms = ((std.perf.now_ns() - t0).to_f64() / 1_000_000.0).to_f32()
+
+    if (try std.path.parent(req.out_path)).ok() is .Some(par) {
+        if !par.is_empty() { std.sys.Fs.make_dir_all(par)? }
+    }
+    let img = image.Image { w: 1280u32, h: 720u32, pixels: move px }
+    let png = image.png_encode(img) catch {
+        err => fail AssetError { message: "PNG encode failed for ${req.out_path}: $err" }
+    }
+    std.sys.Fs.write_atomic(req.out_path, png.view_of())?
+
+    CaptureSnapReport {
+        out_path: req.out_path.clone()
+        width: 1280u32
+        height: 720u32
+        render_ms: round4(render_ms)
+        backend: renderer.backend_label.clone()
+        mode: req.mode.slug()
+        theme: req.theme.label()
+        parts_count: aw.parts.len()
+    }
+}
+
+/// Export all currently assembled parts (at their live post-physics world poses) to a binary `.glb` file.
+pub fn AssemblyWorld.export_glb(aw: AssemblyWorld, out_path: str) -> ExportGlbReport needs { std.sys.Fs } fails { AssetError, std.sys.IoError } {
+    let export_parts: Vec<GlbExportPart> = []
+    let total_tris: u64 = 0
+    for p in aw.parts {
+        if p.shape == .GlbMesh || p.shape == .ObjMesh {
+            for si in 0..p.local_submeshes.len() {
+                let sub = p.local_submeshes[si]
+                let part_name = if p.local_submeshes.len() == 1 { p.id.clone() } else { "${p.id}_${sub.name}" }
+                let sub_m = Mat4.from_trs(sub.base_translation, sub.base_rotation, sub.base_scale)
+                let baked: Vec<Vertex> = Vec.with_capacity(sub.vertices.len())
+                for v in sub.vertices {
+                    let bp = sub_m.transform_point(vec3(v.px, v.py, v.pz))
+                    let bn = sub_m.transform_normal(vec3(v.nx, v.ny, v.nz))
+                    baked.push(Vertex { px: bp.x, py: bp.y, pz: bp.z, nx: bn.x, ny: bn.y, nz: bn.z, bx: v.bx, by: v.by, bz: v.bz })
+                }
+                total_tris += baked.len() / 3
+                let mat = if p.has_custom_material { p.material } else { sub.material }
+                export_parts.push(GlbExportPart {
+                    name: part_name
+                    translation: p.pos
+                    rotation: p.rot
+                    scale: p.scale
+                    material: mat
+                    vertices: move baked
+                })
+            }
+        } else {
+            let verts = match p.shape {
+                .Box => build_chamfered_unit_box(0.085)
+                .Sphere => build_smooth_sphere(20, 32)
+                .Cylinder => build_beveled_cylinder(28, 0.08)
+                .Ramp => build_beveled_ramp()
+                .Panel => build_beveled_panel()
+                .GlbMesh | .ObjMesh => build_chamfered_unit_box(0.085)
+            }
+            total_tris += verts.len() / 3
+            export_parts.push(GlbExportPart {
+                name: p.id.clone()
+                translation: p.pos
+                rotation: p.rot
+                scale: p.scale.scale(0.5)
+                material: p.material
+                vertices: move verts
+            })
+        }
+    }
+    let bytes = write_glb_file(out_path, export_parts.view_of())?
+    ExportGlbReport {
+        out_path: out_path.clone()
+        bytes
+        parts_count: aw.parts.len()
+        triangles: total_tris
+    }
+}
