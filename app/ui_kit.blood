@@ -12,14 +12,19 @@ pub fn srgb_ink(r: u8, g: u8, b: u8, a: f32 = 1.0) -> ui.Color {
     ui.Color.srgb(r, g, b, a)
 }
 
-/// Dark-studio color palette anchored to `hero.theme.Theme.skin(.Dark, .BloodRed)`.
+/// Authentic Blood-style architectural UI palette (`Obsidian Metal` dark + `Alabaster Studio` light)
+/// anchored to `hero.theme.Theme.skin(_, .BloodRed)` and signature Blood Red `#dc1f3a`.
 @derive(Copy)
 pub struct StudioPalette {
+    pub stage: StageTheme
     pub bg: ui.Color
     pub chrome: ui.Color
     pub panel: ui.Color
     pub card: ui.Color
     pub card_alt: ui.Color
+    pub glass: ui.Color
+    pub glass_item: ui.Color
+    pub glass_hover: ui.Color
     pub border: ui.Color
     pub border_hi: ui.Color
     pub text: ui.Color
@@ -28,31 +33,83 @@ pub struct StudioPalette {
     pub accent: ui.Color
     pub accent_hover: ui.Color
     pub accent_soft: ui.Color
+    pub accent_soft_hover: ui.Color
     pub accent_fg: ui.Color
+    pub accent_text: ui.Color
+    pub track: ui.Color
+    pub thumb: ui.Color
     pub success: ui.Color
     pub success_soft: ui.Color
     pub warning: ui.Color
+    pub shadow_a: f32
+    pub accent_glow_a: f32
 }
 
-pub fn StudioPalette.dark_blood(t: hero.theme.Theme) -> StudioPalette {
-    StudioPalette {
-        bg: srgb_ink(11, 13, 18)
-        chrome: srgb_ink(15, 18, 25)
-        panel: srgb_ink(17, 20, 28)
-        card: srgb_ink(23, 27, 37)
-        card_alt: srgb_ink(30, 35, 48)
-        border: srgb_ink(38, 45, 60)
-        border_hi: srgb_ink(58, 68, 88)
-        text: srgb_ink(242, 245, 250)
-        muted: srgb_ink(154, 165, 184)
-        subtle: srgb_ink(108, 118, 138)
-        accent: ui_ink(t.accent)
-        accent_hover: ui_ink(t.hover(.Accent))
-        accent_soft: srgb_ink(56, 17, 30)
-        accent_fg: srgb_ink(255, 255, 255)
-        success: srgb_ink(74, 222, 128)
-        success_soft: srgb_ink(14, 38, 28)
-        warning: srgb_ink(245, 158, 11)
+pub fn StudioPalette.for_stage(stage: StageTheme) -> StudioPalette {
+    let t = match stage {
+        .Alabaster => hero.theme.Theme.skin(.Light, .BloodRed)
+        .Obsidian => hero.theme.Theme.skin(.Dark, .BloodRed)
+    }
+    let hero_hover = ui_ink(t.hover(.Accent))
+    match stage {
+        .Alabaster => StudioPalette {
+            stage: .Alabaster
+            bg: srgb_ink(244, 243, 239)
+            chrome: srgb_ink(252, 251, 249)
+            panel: srgb_ink(249, 248, 245)
+            card: srgb_ink(255, 255, 255)
+            card_alt: srgb_ink(241, 239, 233)
+            glass: srgb_ink(255, 255, 255, 0.90)
+            glass_item: srgb_ink(248, 247, 244, 0.94)
+            glass_hover: srgb_ink(241, 239, 233, 0.98)
+            border: srgb_ink(227, 223, 214)
+            border_hi: srgb_ink(206, 200, 189)
+            text: srgb_ink(19, 21, 26)
+            muted: srgb_ink(86, 93, 106)
+            subtle: srgb_ink(134, 141, 154)
+            accent: srgb_ink(220, 31, 58)
+            accent_hover: hero_hover
+            accent_soft: srgb_ink(252, 236, 239)
+            accent_soft_hover: srgb_ink(249, 218, 224)
+            accent_fg: srgb_ink(255, 255, 255)
+            accent_text: srgb_ink(184, 20, 44)
+            track: srgb_ink(226, 222, 214)
+            thumb: srgb_ink(255, 255, 255)
+            success: srgb_ink(5, 150, 105)
+            success_soft: srgb_ink(234, 250, 243)
+            warning: srgb_ink(217, 119, 6)
+            shadow_a: 0.10
+            accent_glow_a: 0.22
+        }
+        .Obsidian => StudioPalette {
+            stage: .Obsidian
+            bg: srgb_ink(9, 11, 15)
+            chrome: srgb_ink(13, 16, 22)
+            panel: srgb_ink(15, 18, 25)
+            card: srgb_ink(21, 25, 35)
+            card_alt: srgb_ink(28, 34, 48)
+            glass: srgb_ink(13, 16, 23, 0.88)
+            glass_item: srgb_ink(20, 24, 34, 0.86)
+            glass_hover: srgb_ink(30, 36, 50, 0.94)
+            border: srgb_ink(34, 40, 54)
+            border_hi: srgb_ink(52, 61, 82)
+            text: srgb_ink(244, 245, 248)
+            muted: srgb_ink(152, 162, 180)
+            subtle: srgb_ink(104, 115, 135)
+            accent: srgb_ink(220, 31, 58)
+            accent_hover: hero_hover
+            accent_soft: srgb_ink(52, 16, 26)
+            accent_soft_hover: srgb_ink(70, 21, 35)
+            accent_fg: srgb_ink(255, 255, 255)
+            accent_text: srgb_ink(255, 122, 142)
+            track: srgb_ink(27, 33, 48)
+            thumb: srgb_ink(250, 251, 255)
+            success: srgb_ink(52, 211, 153)
+            success_soft: srgb_ink(13, 41, 31)
+            warning: srgb_ink(245, 158, 11)
+            shadow_a: 0.40
+            accent_glow_a: 0.34
+        }
     }
 }
 
@@ -111,11 +168,16 @@ pub fn font_ui(size_pt: f32, face: u8, tabular: bool = false) -> ui.Font {
     ui.Font { size_pt, face, explicit_face: true, tabular_digits: tabular }
 }
 
-/// Crisp section header caption (uppercase technical-art studio label).
+/// Crisp 1px architectural horizontal hairline divider.
+pub fn hairline_h<Msg>(mut v: ui.View<Msg>, key: str, p: StudioPalette) {
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.border) }) })
+}
+
+/// Crisp section header caption (uppercase tracked architectural label).
 pub fn section_label<Msg>(mut v: ui.View<Msg>, key: str, text: str, p: StudioPalette) {
     let st = v.style(ui.Style {
         color: .Some(p.subtle)
-        font: ui.Font { size_pt: 10.5, face: ui.FACE_SEMIBOLD, explicit_face: true, letter_spacing: 0.7 }
+        font: ui.Font { size_pt: 9.5, face: ui.FACE_SEMIBOLD, explicit_face: true, letter_spacing: 1.1 }
     })
     v.text(key, text, st)
 }
@@ -124,7 +186,7 @@ pub fn section_label<Msg>(mut v: ui.View<Msg>, key: str, text: str, p: StudioPal
 @derive(Copy, Eq)
 pub enum PillTone { Neutral, Active, Primary }
 
-/// Compact pill button with optional vector icon and semantic studio tone.
+/// Architectural floating pill button with optional vector icon and signature Blood Red `#dc1f3a` accents.
 pub fn studio_pill<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -136,36 +198,41 @@ pub fn studio_pill<Msg>(
     move msg: Msg,
 ) {
     let bg = match tone { .Primary => p.accent, .Active => p.accent_soft, .Neutral => p.card }
-    let hover = match tone { .Primary => p.accent_hover, .Active => srgb_ink(78, 22, 40), .Neutral => p.card_alt }
-    let fg = match tone { .Primary => p.accent_fg, .Active => p.text, .Neutral => p.muted }
+    let hover = match tone { .Primary => p.accent_hover, .Active => p.accent_soft_hover, .Neutral => p.card_alt }
+    let fg = match tone { .Primary => p.accent_fg, .Active => p.accent_text, .Neutral => p.muted }
     let border = match tone { .Primary | .Active => p.accent, .Neutral => p.border }
-    let left_pad: f32 = if icon.is_some() { 26.0 } else { 10.0 }
+    let left_pad: f32 = if icon.is_some() { 26.0 } else { 11.0 }
+    let glow_a: f32 = match tone { .Primary => p.accent_glow_a, .Active | .Neutral => 0.0 }
     let st = ui.Style {
-        font: font_ui(11.5, if tone == .Neutral { ui.FACE_MEDIUM } else { ui.FACE_SEMIBOLD })
+        font: font_ui(11.0, if tone == .Neutral { ui.FACE_MEDIUM } else { ui.FACE_SEMIBOLD })
         color: .Some(fg)
         bg: .Some(bg)
         hover_bg: .Some(hover)
         pressed_bg: .Some(hover)
         border: .Some(border)
         border_w: 1.0
-        radius: 6.0
-        pad: ui.Insets { left: left_pad, right: 10.0, top: 0.0, bottom: 0.0 }
+        radius: height * 0.5
+        pad: ui.Insets { left: left_pad, right: 11.0, top: 0.0, bottom: 0.0 }
         text_trim: .Cap
         text_align: .Some(.Center)
+        shadow_alpha: glow_a
+        shadow_blur: if tone == .Primary { 10.0 } else { 0.0 }
+        shadow_dy: if tone == .Primary { 2.0 } else { 0.0 }
         transition: .Curve(motion.SNAP.enter)
     }
     v.stack(key, ui.Box { w: .Hug, h: .Fixed(height) }) { mut v =>
         v.button_box("btn", label, .Hug, .Fixed(height), v.style(st), move msg)
         if icon is .Some(ic) {
-            v.row("ic_row", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets { left: 8.0 } }) { mut v =>
+            let ic_key = match tone { .Primary => "ic_p", .Active => "ic_a", .Neutral => "ic_n" }
+            v.row("ic_row", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets { left: 9.0 } }) { mut v =>
                 v.decorative()
-                studio_icon(mut v, "ic", ic, 13.0, fg)
+                studio_icon(mut v, ic_key, ic, 12.5, fg)
             }
         }
     }
 }
 
-/// Full-width primary studio action CTA button (used for "Send to Agent").
+/// Full-width primary Blood Red (`#dc1f3a`) studio action pill CTA ("Send to Agent").
 pub fn studio_cta<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -175,32 +242,32 @@ pub fn studio_cta<Msg>(
     move msg: Msg,
 ) {
     let st = ui.Style {
-        font: font_ui(12.5, ui.FACE_SEMIBOLD)
+        font: font_ui(12.0, ui.FACE_SEMIBOLD)
         color: .Some(p.accent_fg)
         bg: .Some(p.accent)
         hover_bg: .Some(p.accent_hover)
         pressed_bg: .Some(p.accent_hover)
-        border: .Some(srgb_ink(255, 110, 138, 0.35))
+        border: .Some(srgb_ink(255, 120, 140, 0.30))
         border_w: 1.0
-        radius: 7.0
+        radius: 18.0
         pad: ui.Insets { left: 32.0, right: 14.0, top: 0.0, bottom: 0.0 }
         text_trim: .Cap
         text_align: .Some(.Center)
-        shadow_alpha: 0.28
-        shadow_blur: 10.0
-        shadow_dy: 2.0
+        shadow_alpha: p.accent_glow_a
+        shadow_blur: 14.0
+        shadow_dy: 3.0
         transition: .Curve(motion.SNAP.enter)
     }
     v.stack(key, ui.Box { w: .Fill, h: .Fixed(36.0) }) { mut v =>
         v.button_box("btn", label, .Fill, .Fixed(36.0), v.style(st), move msg)
-        v.row("ic_row", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, pad: ui.Insets { left: 14.0 } }) { mut v =>
+        v.row("ic_row", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, pad: ui.Insets { left: 16.0 } }) { mut v =>
             v.decorative()
-            studio_icon(mut v, "ic", icon, 15.0, p.accent_fg)
+            studio_icon(mut v, "ic", icon, 14.5, p.accent_fg)
         }
     }
 }
 
-/// Square compact icon button for timeline transport (`Reset`, `Step -`, `Play/Pause`, `Step +`).
+/// Circular architectural icon button for timeline transport and drawer actions.
 pub fn studio_icon_btn<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -222,19 +289,23 @@ pub fn studio_icon_btn<Msg>(
         pressed_bg: .Some(hover)
         border: .Some(border)
         border_w: 1.0
-        radius: 6.0
+        radius: size * 0.5
+        shadow_alpha: if primary { p.accent_glow_a } else { 0.0 }
+        shadow_blur: if primary { 10.0 } else { 0.0 }
+        shadow_dy: if primary { 2.0 } else { 0.0 }
         transition: .Curve(motion.SNAP.enter)
     }
     v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
         v.button_box("btn", label, .Fixed(size), .Fixed(size), v.style(st), move msg)
         v.row("ic_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
-            studio_icon(mut v, "ic", icon, 14.0, fg)
+            let ic_key = if primary { "ic_p_$label" } else { "ic_n_$label" }
+            studio_icon(mut v, ic_key, icon, 13.5, fg)
         }
     }
 }
 
-/// Non-interactive floating telemetry badge overlaid on the 3D viewport.
+/// Non-interactive floating frosted capsule telemetry badge overlaid on the 3D viewport.
 pub fn hud_badge<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -243,16 +314,19 @@ pub fn hud_badge<Msg>(
     p: StudioPalette,
 ) {
     let box_st = v.style(ui.Style {
-        bg: .Some(srgb_ink(12, 15, 22, 0.84))
-        border: .Some(srgb_ink(54, 64, 84, 0.72))
+        bg: .Some(p.glass)
+        border: .Some(p.border_hi)
         border_w: 1.0
-        radius: 6.0
+        radius: 13.0
+        shadow_alpha: p.shadow_a * 0.55
+        shadow_blur: 10.0
+        shadow_dy: 2.0
     })
     let txt_st = v.style(ui.Style {
         color: .Some(p.text)
-        font: font_ui(11.0, ui.FACE_MEDIUM, true)
+        font: font_ui(10.5, ui.FACE_MEDIUM, true)
     })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed(26.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: box_st }) { mut v =>
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(26.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(11.0, 0.0), style: box_st }) { mut v =>
         if dot_color is .Some(dc) {
             let d_st = v.style(ui.Style { bg: .Some(dc), radius: 3.5 })
             v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: d_st })
@@ -281,9 +355,9 @@ pub fn mini_slider<Msg>(
 
     let lbl_st = v.style(ui.Style { color: .Some(p.muted), font: font_ui(10.5, ui.FACE_MEDIUM) })
     let hit_st = v.style(ui.Style { color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear()) })
-    let track_st = v.style(ui.Style { bg: .Some(srgb_ink(32, 38, 52)), radius: 2.5 })
-    let fill_st = v.style(ui.Style { bg: .Some(p.accent), radius: 2.5 })
-    let thumb_st = v.style(ui.Style { bg: .Some(srgb_ink(248, 250, 255)), border: .Some(p.accent), border_w: 1.5, radius: 5.0 })
+    let track_st = v.style(ui.Style { bg: .Some(p.track), radius: 2.0 })
+    let fill_st = v.style(ui.Style { bg: .Some(p.accent), radius: 2.0 })
+    let thumb_st = v.style(ui.Style { bg: .Some(p.thumb), border: .Some(p.accent), border_w: 1.5, radius: 5.0 })
 
     v.row(key, ui.Box { w: .Hug, h: .Fixed(26.0), gap: 6.0, align: .Center }) { mut v =>
         v.text("lbl", label, lbl_st)
@@ -297,7 +371,7 @@ pub fn mini_slider<Msg>(
             }
             v.row("rail", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
                 v.decorative()
-                v.row("tr", ui.Box { w: .Fill, h: .Fixed(5.0), style: track_st }) { mut v =>
+                v.row("tr", ui.Box { w: .Fill, h: .Fixed(4.0), style: track_st }) { mut v =>
                     v.rect("fl", ui.Box { w: .Fixed(tx + thumb_w * 0.5), h: .Fill, style: fill_st })
                 }
             }
@@ -310,7 +384,7 @@ pub fn mini_slider<Msg>(
     }
 }
 
-/// Studio timeline frame scrubber with dark track, crimson fill, and smooth drag handling.
+/// Sleek architectural timeline scrubber with Blood Red `#dc1f3a` fill and smooth drag handling.
 pub fn studio_scrubber<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -328,19 +402,19 @@ pub fn studio_scrubber<Msg>(
     let thumb_x = ratio * travel
 
     let hit_st = v.style(ui.Style { color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear()) })
-    let track_st = v.style(ui.Style { bg: .Some(srgb_ink(26, 31, 44)), border: .Some(p.border), border_w: 1.0, radius: 4.0 })
-    let fill_st = v.style(ui.Style { bg: .Some(p.accent), radius: 3.0 })
+    let track_st = v.style(ui.Style { bg: .Some(p.track), border: .Some(p.border), border_w: 1.0, radius: 3.0 })
+    let fill_st = v.style(ui.Style { bg: .Some(p.accent), radius: 2.5 })
     let thumb_st = v.style(ui.Style {
-        bg: .Some(srgb_ink(250, 250, 255))
+        bg: .Some(p.thumb)
         border: .Some(p.accent)
         border_w: 2.0
         radius: 6.0
-        shadow_alpha: 0.35
+        shadow_alpha: p.shadow_a * 0.8
         shadow_blur: 6.0
         shadow_dy: 1.0
     })
 
-    v.stack(key, ui.Box { w: .Fixed(track_w), h: .Fixed(28.0) }) { mut v =>
+    v.stack(key, ui.Box { w: .Fixed(track_w), h: .Fixed(26.0) }) { mut v =>
         let next_f = if frame + 1 < max_frames { frame + 1 } else { 0 }
         v.button_box("action", "Scrub timeline", .Fill, .Fill, hit_st, send(next_f))
         v.on_drag { ev =>
@@ -352,14 +426,14 @@ pub fn studio_scrubber<Msg>(
         }
         v.row("rail", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
             v.decorative()
-            v.row("track", ui.Box { w: .Fill, h: .Fixed(8.0), style: track_st }) { mut v =>
+            v.row("track", ui.Box { w: .Fill, h: .Fixed(6.0), style: track_st }) { mut v =>
                 v.rect("fill", ui.Box { w: .Fixed(thumb_x + thumb_w * 0.5), h: .Fill, style: fill_st })
             }
         }
         v.row("handle", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
             v.decorative()
             v.spacer("off", .Fixed(thumb_x), .Hug)
-            v.rect("thumb", ui.Box { w: .Fixed(thumb_w), h: .Fixed(18.0), style: thumb_st })
+            v.rect("thumb", ui.Box { w: .Fixed(thumb_w), h: .Fixed(16.0), style: thumb_st })
         }
     }
 }

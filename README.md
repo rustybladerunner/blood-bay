@@ -5,11 +5,16 @@ A native, GPU-accelerated **3D Model, Animation & Simulation Review Bay** writte
 Drop a folder of `.glb` / `.obj` assets or inspect live `bbox3d` physics simulations at 60 FPS — orbit, pan, zoom, switch between **PBR / Wireframe / Normals / Bounds**, compare against a live **Reference PiP** overlay, pin an exact 3D surface defect, and click **Send to Agent** to emit `.blood-bay/feedback.json` + a lossless PNG snapshot + a clipboard-ready agent prompt. When your coding agent overwrites the asset, Blood Bay hot-reloads instantaneously.
 
 <p align="center">
-  <img src="media/hero_pbr.png" alt="Blood Bay PBR studio viewport with Reference PiP and Agent Feedback rail" width="100%">
+  <img src="media/hero_alabaster.png" alt="Blood Bay — Alabaster Studio light theme with CNC synth deck, Studio Lighting drawer, and floating controls" width="100%">
+</p>
+
+<p align="center">
+  <img src="media/hero_pbr.png" alt="Blood Bay — Obsidian Metal dark theme with PBR synth deck, Reference PiP, and Agent Feedback rail" width="100%">
 </p>
 
 ## Highlights
 
+- **Authentic Blood-Style UI (`Alabaster Studio` & `Obsidian Metal`):** Signature Blood Red (`#dc1f3a`) accents, razor-sharp `1px` architectural hairlines, floating capsule controls, and one-click Light / Dark theme switching (`D` or `--theme alabaster|obsidian`) that synchronizes both the native UI shell and the 3D GPU cyclorama stage.
 - **Hardware GPU 3D Viewport (`bgpu`):** Direct3D 12, Vulkan, and Metal via 4× MSAA offscreen rendering, 2048×2048 3×3 PCF soft shadows, Cook-Torrance GGX PBR + RGB emissive glow, anti-aliased `fwidth()` metric ground grid, barycentric **Wireframe**, **World Normals**, and **Bounds** modes.
 - **Studio Lighting Library & Floating Look-Dev Bar:** Collapsible left HDRI lighting drawer with 5 real-time studio rigs (`Soft Octabox Studio`, `Photography Studio`, `Contrasting Studio Lights`, `Broad Studio Fill`, `Noir Rim`), live **Studio bg / HDRI bg** dome switcher, **Rotate** & **Exposure** sliders, and toggleable **Reference PiP**.
 - **Native `.glb` & `.obj` Loaders + Keyframe Animations:** Parses binary glTF 2.0 (`.glb`) PBR materials, node TRS transforms, and keyframe animation channels (with quaternion slerp), plus Wavefront `.obj` meshes with automatic smooth normal synthesis and SHA-256 content digests.
@@ -89,11 +94,15 @@ blood build blood_bay.main -o out\blood-bay.exe
 # Launch interactive review bay watching the bundled CC0 studio demo assets
 ./out/blood-bay --dir examples/studio_assets
 
+# Launch in Alabaster Studio light mode or Obsidian Metal dark mode
+./out/blood-bay --dir examples/studio_assets --theme alabaster
+./out/blood-bay --dir examples/studio_assets --theme obsidian
+
 # Launch directly into the live 60 FPS bbox3d monolith demolition simulation
 ./out/blood-bay --scene sim --mode pbr
 
 # Capture a headless 1280x720 window-only PNG screenshot (zero OS chrome)
-./out/blood-bay --scene gyro --mode pbr --pin --send-feedback --snap out/review.png
+./out/blood-bay --scene synth --theme alabaster --mode pbr --pin --send-feedback --snap out/review.png
 
 # Capture a 15-second 60 FPS PNG frame sequence (900 frames) for video encoding
 ./out/blood-bay --video-dir out/frames --frames 900
@@ -105,6 +114,7 @@ blood build blood_bay.main -o out\blood-bay.exe
 | **Scroll Wheel** | Smooth camera zoom |
 | **Right-Click** (or **Pin** toggle + click) | Raycast and anchor 3D defect pin + surface normal |
 | **`1` / `2` / `3` / `4`** | Switch **PBR** / **Wireframe** / **Normals** / **Bounds** |
+| **`D`** | Toggle **Alabaster Studio** (light) / **Obsidian Metal** (dark) theme |
 | **`L`** | Toggle Left **Studio Lighting Library** drawer |
 | **`H`** | Toggle **Studio bg** vs **HDRI bg** 360° dome |
 | **`Space`** | Play / Pause animation or `bbox3d` simulation |
@@ -120,6 +130,12 @@ Included under [`examples/studio_assets/`](examples/studio_assets/) so cloning g
 - `studio_gyro.glb` — 8,576-triangle binary glTF 2.0 precision gimbal & sculpted `(3, 5)` torus-knot core with 3 PBR metallic materials and a smooth 5-second keyframe precession animation.
 - `turbine_rotor.obj` — 8,448-triangle Wavefront OBJ 12-blade machined axial turbine rotor with cambered airfoil blades, nosecone hub, and chamfered outer shroud.
 - `Monolith Sim` (`bbox3d`) — Live 40-body chamfered basalt, brushed titanium, and anodized crimson architectural vault struck by a high-momentum kinetic sphere at 60 Hz.
+
+## Origin
+
+Blood Bay wasn't conjured from scratch in a single prompt — it is the **Blood port ("hematopoiesis")** of a 3D agent-review bay we have been building and dogfooding daily for months.
+It started as a live web Three.js review bay, evolved into a native Rust desktop viewer for high-throughput asset inspection, and is now rewritten into native Blood on `bgpu`, `bbox3d`, and `BloodHeroUI`.
+Every workflow primitive here — directory hot-reload, side-by-side Reference PiP, 3D surface defect pinning, and the `.blood-bay/feedback.json` agent loop — comes directly from daily AI-assisted 3D production use.
 
 ## Documentation
 

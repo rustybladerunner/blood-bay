@@ -144,11 +144,12 @@ test "feedback packet writes valid JSON, snapshot PNG, and agent prompt" {
 }
 
 test "cli parser and ui reducer update state cleanly" {
-    let opts = parse_cli(["--dir", "assets", "--scene", "sim", "--mode", "normals", "--lighting", "noir", "--hdri-bg", "--frame", "42", "--pin", "--no-pip"])
+    let opts = parse_cli(["--dir", "assets", "--scene", "sim", "--mode", "normals", "--lighting", "noir", "--theme", "alabaster", "--hdri-bg", "--frame", "42", "--pin", "--no-pip"])
     assert opts.dir == "assets"
     assert opts.initial_scene == "sim"
     assert opts.initial_mode == .Normals
     assert opts.initial_lighting == .NoirRim
+    assert opts.initial_theme == .Alabaster
     assert opts.hdri_bg
     assert opts.initial_frame == 42
     assert opts.auto_pin
@@ -156,9 +157,13 @@ test "cli parser and ui reducer update state cleanly" {
 
     let .Some(s1) = ui.ExternalSlot.new(1u32) else { assert false; return }
     let .Some(s2) = ui.ExternalSlot.new(2u32) else { assert false; return }
-    let theme = hero.theme.Theme.skin(.Dark, .BloodRed)
-    let st = UiState { palette: StudioPalette.dark_blood(theme), main_slot: s1, pip_slot: s2 }
+    let st = UiState { palette: StudioPalette.for_stage(.Obsidian), theme: .Obsidian, main_slot: s1, pip_slot: s2 }
     let cmds = ui.Cmds.new<Msg>()
+    update_blood_bay(mut st, .ToggleTheme, mut cmds)
+    assert st.theme == .Alabaster
+    assert st.palette.stage == .Alabaster
+    update_blood_bay(mut st, .ToggleTheme, mut cmds)
+    assert st.theme == .Obsidian
     update_blood_bay(mut st, .SetMode(.Wireframe), mut cmds)
     assert st.mode == .Wireframe
     update_blood_bay(mut st, .SetLighting(.NoirRim), mut cmds)

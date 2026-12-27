@@ -405,6 +405,17 @@ pub enum RenderTargetKind { Main, Pip }
 @derive(Copy, Eq)
 pub enum BackdropKind { StudioCyclorama, HdriDome }
 
+/// Studio stage & UI polarity (`Alabaster Studio` light gallery vs `Obsidian Metal` dark studio).
+@derive(Copy, Eq, Show)
+pub enum StageTheme { Obsidian, Alabaster }
+
+pub fn StageTheme.label(t: StageTheme) -> str {
+    match t {
+        .Alabaster => "Alabaster"
+        .Obsidian => "Obsidian"
+    }
+}
+
 /// Parameters describing one studio render frame.
 @derive(Copy)
 pub struct RenderRequest {
@@ -414,6 +425,7 @@ pub struct RenderRequest {
     pub lighting: StudioLighting = .SoftOctabox
     pub exposure: f32 = 1.15
     pub backdrop: BackdropKind = .StudioCyclorama
+    pub stage: StageTheme = .Obsidian
     pub time_s: f32 = 0.0
     pub scene_bounds: Aabb
 }
@@ -449,7 +461,8 @@ pub fn StudioRenderer.render_frame(
     push_f32_4(mut g_bytes, rim_dir.x, rim_dir.y, rim_dir.z, 18.0)
     push_f32_4(mut g_bytes, center.x, center.y, center.z, rad)
     let hdri_f: f32 = match req.backdrop { .HdriDome => 1.0, .StudioCyclorama => 0.0 }
-    push_f32_4(mut g_bytes, req.lighting.shader_id(), req.exposure, hdri_f, aspect)
+    let stage_f: f32 = match req.stage { .Alabaster => 1.0, .Obsidian => 0.0 }
+    push_f32_4(mut g_bytes, req.lighting.shader_id(), req.exposure, hdri_f, stage_f)
     r.device.write_buffer(r.globals_buf, 0, g_bytes)
 
     let draw_count = std.num.min(draws.len(), MAX_DRAW_OBJECTS)
@@ -491,10 +504,14 @@ pub fn StudioRenderer.render_frame(
     s_pass.end(mut encoder)
 
     // Pass 2: Main 4x MSAA Studio pass.
+    let clear_col = match req.stage {
+        .Alabaster => bgpu_types.Color { r: 0.93, g: 0.92, b: 0.90, a: 1.0 }
+        .Obsidian => bgpu_types.Color { r: 0.035, g: 0.043, b: 0.058, a: 1.0 }
+    }
     let color_att = bgpu.RenderPassColorAttachment {
         view: tgt.msaa_color_view
         resolve_target: .Some(tgt.resolve_view)
-        ops: .{ load: .Clear(.{ r: 0.04, g: 0.05, b: 0.07, a: 1.0 }), store: .Discard }
+        ops: .{ load: .Clear(clear_col), store: .Discard }
     }
     let m_pass = encoder.begin_render_pass(
         color_attachments: [.Some(color_att)],
@@ -729,20 +746,31 @@ fn fs_backdrop(in: BackdropOut) -> @location(0) vec4<f32> {
     let rig_id = i32(u_globals.studio_ctrl.x + 0.5);
     let exposure = u_globals.studio_ctrl.y;
     let hdri_bg = u_globals.studio_ctrl.z > 0.5;
+    let light_stage = u_globals.studio_ctrl.w > 0.5;
     if (hdri_bg) {
         let p_far = u_globals.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
         let world_far = p_far.xyz / max(abs(p_far.w), 0.0001);
         let ray_dir = normalize(world_far - u_globals.camera_pos.xyz);
-        let env = studio_env(ray_dir, 0.24, rig_id) * 0.62 * exposure;
+        var env = studio_env(ray_dir, 0.24, rig_id) * 0.62 * exposure;
+        if (light_stage) {
+            env = mix(vec3<f32>(0.76, 0.75, 0.72), env + vec3<f32>(0.42, 0.42, 0.41), 0.65);
+        }
         return vec4<f32>(linear_to_srgb(aces_tonemap(env)), 1.0);
     }
     let centered = in.uv - vec2<f32>(0.5, 0.54);
     let r2 = dot(centered, centered);
     let top_glow = exp(-r2 * 2.5);
     let bottom_grad = smoothstep(0.0, 0.92, in.uv.y);
-    let dark_base = vec3<f32>(0.015, 0.018, 0.025);
-    let mid_studio = vec3<f32>(0.044, 0.052, 0.070);
-    let key_halo = select(vec3<f32>(0.072, 0.082, 0.110), vec3<f32>(0.095, 0.032, 0.052), rig_id == 4);
+    if (light_stage) {
+        let edge_paper = vec3<f32>(0.78, 0.77, 0.74);
+        let sweep_mid = vec3<f32>(0.90, 0.89, 0.86);
+        let studio_key = select(vec3<f32>(0.08, 0.08, 0.07), vec3<f32>(0.10, 0.05, 0.06), rig_id == 4);
+        let srgb_bg = clamp(mix(edge_paper, sweep_mid, bottom_grad * 0.78) + studio_key * top_glow * 0.75, vec3<f32>(0.0), vec3<f32>(0.97));
+        return vec4<f32>(srgb_bg, 1.0);
+    }
+    let dark_base = vec3<f32>(0.013, 0.016, 0.022);
+    let mid_studio = vec3<f32>(0.038, 0.045, 0.060);
+    let key_halo = select(vec3<f32>(0.066, 0.076, 0.102), vec3<f32>(0.095, 0.026, 0.044), rig_id == 4);
     let lin = (mix(dark_base, mid_studio, bottom_grad * 0.72) + key_halo * top_glow * 0.68) * exposure;
     return vec4<f32>(linear_to_srgb(aces_tonemap(lin)), 1.0);
 }
@@ -776,25 +804,36 @@ fn fs_floor(in: FloorOut) -> @location(0) vec4<f32> {
     }
     let rig_id = i32(u_globals.studio_ctrl.x + 0.5);
     let exposure = u_globals.studio_ctrl.y;
+    let light_stage = u_globals.studio_ctrl.w > 0.5;
     let v = normalize(u_globals.camera_pos.xyz - in.world_pos);
     let n = vec3<f32>(0.0, 1.0, 0.0);
     let l = normalize(u_globals.key_dir.xyz);
     let shadow = sample_shadow_pcf(in.world_pos, max(dot(n, l), 0.1));
 
-    let floor_base = vec3<f32>(0.022, 0.026, 0.034);
+    let sub_g = grid_factor(in.world_pos.xz, 0.5, 0.85);
+    let maj_g = grid_factor(in.world_pos.xz, 2.0, 1.15);
+    let fw_xz = max(fwidth(in.world_pos.xz), vec2<f32>(0.001));
+    let x_axis = 1.0 - smoothstep(0.7, 1.8, abs(in.world_pos.z) / fw_xz.y);
+    let z_axis = 1.0 - smoothstep(0.7, 1.8, abs(in.world_pos.x) / fw_xz.x);
+
+    if (light_stage) {
+        let shadow_tint = mix(0.62, 1.0, shadow);
+        var srgb_fl = vec3<f32>(0.915, 0.908, 0.888) * shadow_tint;
+        let g_mix = clamp(sub_g * 0.12 + maj_g * 0.24, 0.0, 0.34) * fade;
+        srgb_fl = mix(srgb_fl, vec3<f32>(0.52, 0.54, 0.58), g_mix);
+        srgb_fl = mix(srgb_fl, vec3<f32>(0.863, 0.122, 0.227), x_axis * 0.52 * fade);
+        srgb_fl = mix(srgb_fl, vec3<f32>(0.24, 0.45, 0.78), z_axis * 0.42 * fade);
+        return vec4<f32>(clamp(srgb_fl, vec3<f32>(0.0), vec3<f32>(1.0)), fade * 0.95);
+    }
+
+    let floor_base = vec3<f32>(0.019, 0.023, 0.031);
     let refl = studio_env(reflect(-v, n), 0.48, rig_id) * 0.24;
     let shadow_tint = mix(0.24, 1.0, shadow);
     var col = (floor_base + refl) * shadow_tint;
 
-    let sub_g = grid_factor(in.world_pos.xz, 0.5, 0.85) * 0.15;
-    let maj_g = grid_factor(in.world_pos.xz, 2.0, 1.20) * 0.32;
     let grid_ink = vec3<f32>(0.24, 0.29, 0.39);
-    col = mix(col, grid_ink, clamp(sub_g + maj_g, 0.0, 0.62) * fade);
-
-    let fw_xz = max(fwidth(in.world_pos.xz), vec2<f32>(0.001));
-    let x_axis = 1.0 - smoothstep(0.7, 1.8, abs(in.world_pos.z) / fw_xz.y);
-    let z_axis = 1.0 - smoothstep(0.7, 1.8, abs(in.world_pos.x) / fw_xz.x);
-    col = mix(col, vec3<f32>(0.85, 0.14, 0.26), x_axis * 0.58 * fade);
+    col = mix(col, grid_ink, clamp(sub_g * 0.15 + maj_g * 0.32, 0.0, 0.62) * fade);
+    col = mix(col, vec3<f32>(0.863, 0.122, 0.227), x_axis * 0.62 * fade);
     col = mix(col, vec3<f32>(0.22, 0.52, 0.92), z_axis * 0.52 * fade);
 
     return vec4<f32>(linear_to_srgb(aces_tonemap(col * exposure)), fade * 0.94);
@@ -830,6 +869,7 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     let mode = i32(u_globals.camera_pos.w + 0.5);
     let rig_id = i32(u_globals.studio_ctrl.x + 0.5);
     let exposure = u_globals.studio_ctrl.y;
+    let light_stage = u_globals.studio_ctrl.w > 0.5;
     let l_key = normalize(u_globals.key_dir.xyz);
     let l_fill = normalize(vec3<f32>(-0.75, 0.42, 0.52));
     let l_rim = normalize(u_globals.rim_dir.xyz);
@@ -846,12 +886,17 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
         let shadow = sample_shadow_pcf(in.world_pos, max(dot(n, l_key), 0.0));
         let key_d = max(dot(n, l_key), 0.0) * (0.35 + 0.65 * shadow);
         let fill_d = max(dot(n, l_fill), 0.0) * 0.28;
-        let clay = vec3<f32>(0.045, 0.052, 0.068) * (0.44 + 0.95 * key_d + fill_d) + vec3<f32>(0.18, 0.22, 0.30) * fresnel_rim * 0.35;
         let fw = max(fwidth(in.bary), vec3<f32>(0.0005));
         let edge_dist = in.bary / fw;
         let d_min = min(min(edge_dist.x, edge_dist.y), edge_dist.z);
         let wire = 1.0 - smoothstep(0.45, 1.35, d_min);
-        let wire_col = mix(vec3<f32>(0.64, 0.75, 0.92), vec3<f32>(0.98, 0.22, 0.36), fresnel_rim * 0.85);
+        if (light_stage) {
+            let clay_l = vec3<f32>(0.56, 0.55, 0.53) * (0.58 + 0.65 * key_d + fill_d * 0.55);
+            let wire_l = mix(vec3<f32>(0.05, 0.06, 0.08), vec3<f32>(0.86, 0.12, 0.23), fresnel_rim * 0.85);
+            return vec4<f32>(linear_to_srgb(aces_tonemap(mix(clay_l, wire_l, wire * 0.86) * exposure)), 1.0);
+        }
+        let clay = vec3<f32>(0.045, 0.052, 0.068) * (0.44 + 0.95 * key_d + fill_d) + vec3<f32>(0.18, 0.22, 0.30) * fresnel_rim * 0.35;
+        let wire_col = mix(vec3<f32>(0.64, 0.75, 0.92), vec3<f32>(0.98, 0.16, 0.30), fresnel_rim * 0.85);
         let combined = mix(clay, wire_col, wire * 0.88);
         return vec4<f32>(linear_to_srgb(aces_tonemap(combined * exposure)), 1.0);
     }
@@ -909,7 +954,8 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     let kd_env = (vec3<f32>(1.0) - fres_env) * (1.0 - metallic);
     let floor_ao = mix(0.56, 1.0, smoothstep(-0.04, 0.32, in.world_pos.y));
     let spec_weight = mix(0.92, 0.28, roughness);
-    let ambient = (kd_env * albedo * env_diff * 0.78 + fres_env * env_spec * spec_weight) * floor_ao;
+    let stage_bounce = select(vec3<f32>(0.0), vec3<f32>(0.22, 0.215, 0.205) * (0.6 + 0.4 * max(-n.y, 0.0)), light_stage);
+    let ambient = (kd_env * albedo * (env_diff * 0.78 + stage_bounce) + fres_env * (env_spec + stage_bounce * 0.65) * spec_weight) * floor_ao;
 
     let color_lin = (lo + ambient) * exposure + u_obj.emissive_rgb.rgb;
     return vec4<f32>(linear_to_srgb(aces_tonemap(color_lin)), 1.0);

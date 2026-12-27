@@ -11,6 +11,7 @@ pub struct CliOptions {
     pub initial_scene: str = "synth"
     pub initial_mode: RenderMode = .Pbr
     pub initial_lighting: StudioLighting = .SoftOctabox
+    pub initial_theme: StageTheme = .Obsidian
     pub initial_frame: u64 = 0
     pub show_lights: bool = true
     pub hdri_bg: bool = false
@@ -46,6 +47,13 @@ priv fn parse_lighting_str(s: str) -> StudioLighting {
     }
 }
 
+priv fn parse_theme_str(s: str) -> StageTheme {
+    match s {
+        "light" | "alabaster" => .Alabaster
+        _ => .Obsidian
+    }
+}
+
 pub fn parse_cli(args: [str]) -> CliOptions {
     let opts = CliOptions {}
     let i: u64 = 0
@@ -68,6 +76,9 @@ pub fn parse_cli(args: [str]) -> CliOptions {
         } else if a == "--lighting" && i + 1 < args.len() {
             i += 1
             opts.initial_lighting = parse_lighting_str(args[i])
+        } else if a == "--theme" && i + 1 < args.len() {
+            i += 1
+            opts.initial_theme = parse_theme_str(args[i])
         } else if a == "--exposure" && i + 1 < args.len() {
             i += 1
             opts.exposure = (std.num.parse_f64(args[i]) ?? 1.15).to_f32()
@@ -116,18 +127,15 @@ priv struct LoadedAssetEntry {
     mesh_base: u64
 }
 
-priv fn short_tab_name(name: str, fmt: AssetFormat) -> str {
-    if name.contains("synth") { return "Synth Deck · .glb" }
-    if name.contains("gyro") { return "Gyro Core · .glb" }
-    if name.contains("turbine") { return "Turbine · .obj" }
-    let base = if name.ends_with(".glb") || name.ends_with(".obj") {
+priv fn short_tab_name(name: str) -> str {
+    if name.contains("synth") { return "Synth Deck" }
+    if name.contains("gyro") { return "Gyro Core" }
+    if name.contains("turbine") { return "Turbine" }
+    if name.ends_with(".glb") || name.ends_with(".obj") {
         let cut: view str = name[0..(name.len() - 4)]
-        cut.to_owned()
-    } else {
-        name.clone()
+        return cut.to_owned()
     }
-    let ext = match fmt { .Glb => ".glb", .Obj => ".obj", .Sim => ".sim" }
-    "$base$ext"
+    name.clone()
 }
 
 priv fn build_scene_draws(
@@ -305,6 +313,7 @@ priv fn render_and_upload(
         lighting: state.lighting
         exposure: state.exposure
         backdrop: if state.hdri_bg { .HdriDome } else { .StudioCyclorama }
+        stage: state.theme
         time_s
         scene_bounds: bounds
     }
@@ -329,6 +338,7 @@ priv fn render_and_upload(
                 lighting: state.lighting
                 exposure: state.exposure
                 backdrop: .StudioCyclorama
+                stage: state.theme
                 time_s
                 scene_bounds: bounds
             }
@@ -400,7 +410,7 @@ priv fn reload_active_asset(
     watcher.record_hash(fresh.path, fresh.sha256)
     state.assets[idx] = AssetTabInfo {
         name: fresh.name.clone()
-        short_label: short_tab_name(fresh.name, fresh.format)
+        short_label: short_tab_name(fresh.name)
         path: fresh.path.clone()
         format: fresh.format
         sha256: fresh.sha256.clone()
@@ -446,20 +456,28 @@ priv fn apply_video_choreography(
         state.camera.azimuth = 0.36 + frame_idx.to_f32() * 0.011
         state.camera.elevation = 0.56 + std.f32.sin(frame_idx.to_f32() * 0.025) * 0.06
         state.camera.distance = 4.10
-        if frame_idx < 70 {
+        if frame_idx < 105 {
+            state.theme = .Alabaster
+            state.palette = StudioPalette.for_stage(.Alabaster)
             state.lighting = .SoftOctabox
             state.hdri_bg = false
-            state.exposure = 1.15
-        } else if frame_idx < 140 {
+            state.exposure = 1.12
+        } else if frame_idx < 160 {
+            state.theme = .Obsidian
+            state.palette = StudioPalette.for_stage(.Obsidian)
             state.lighting = .PhotographyStudio
             state.hdri_bg = true
             state.exposure = 1.18
         } else {
+            state.theme = .Obsidian
+            state.palette = StudioPalette.for_stage(.Obsidian)
             state.lighting = .NoirRim
             state.hdri_bg = false
             state.exposure = 1.24
         }
     } else if frame_idx < 330 {
+        state.theme = .Obsidian
+        state.palette = StudioPalette.for_stage(.Obsidian)
         state.active_scene = .Asset(synth_idx)
         state.show_lights = false
         state.hdri_bg = false
@@ -482,6 +500,8 @@ priv fn apply_video_choreography(
         }
     } else if frame_idx < 450 {
         let local = frame_idx - 330
+        state.theme = .Alabaster
+        state.palette = StudioPalette.for_stage(.Alabaster)
         state.active_scene = .Asset(gyro_idx)
         state.mode = if local < 85 { .Pbr } else { .Wireframe }
         state.lighting = .ContrastingLights
@@ -497,6 +517,8 @@ priv fn apply_video_choreography(
         let sim_f = std.num.min(frame_idx - 450, 269u64)
         sim.ensure_frame(sim_f)?
         let snap = sim.frame_view(sim_f)
+        state.theme = .Obsidian
+        state.palette = StudioPalette.for_stage(.Obsidian)
         state.active_scene = .PhysicsSim
         state.lighting = .PhotographyStudio
         state.show_lights = false
@@ -512,6 +534,8 @@ priv fn apply_video_choreography(
         state.camera.distance = 6.70 - std.f32.min(sim_f.to_f32() * 0.003, 0.55)
     } else {
         let local = frame_idx - 720
+        state.theme = .Obsidian
+        state.palette = StudioPalette.for_stage(.Obsidian)
         state.active_scene = .Asset(synth_idx)
         state.mode = .Pbr
         state.lighting = .NoirRim
@@ -543,6 +567,7 @@ priv fn run_app(opts: CliOptions) -> u8 needs { bgpu.Gpu, std.Log, ui.WindowHost
         help.push("  --scene NAME       Initial scene: synth | gyro | turbine | sim\n")
         help.push("  --mode MODE        Initial render mode: pbr | wireframe | normals | bounds\n")
         help.push("  --lighting RIG     Studio lighting rig: octabox | photo | contrast | fill | noir\n")
+        help.push("  --theme THEME      Studio UI & stage theme: obsidian (dark) | alabaster (light)\n")
         help.push("  --exposure VAL     Exposure multiplier (default: 1.15)\n")
         help.push("  --lights/--no-lights  Show or collapse left Studio Lighting Library drawer\n")
         help.push("  --hdri-bg          Render 360-degree HDRI softbox dome backdrop\n")
@@ -584,7 +609,7 @@ priv fn run_app(opts: CliOptions) -> u8 needs { bgpu.Gpu, std.Log, ui.WindowHost
             wa.sha256 = sc.sha256.clone()
             tab_infos.push(AssetTabInfo {
                 name: sc.name.clone()
-                short_label: short_tab_name(sc.name, sc.format)
+                short_label: short_tab_name(sc.name)
                 path: sc.path.clone()
                 format: sc.format
                 sha256: sc.sha256.clone()
@@ -611,9 +636,9 @@ priv fn run_app(opts: CliOptions) -> u8 needs { bgpu.Gpu, std.Log, ui.WindowHost
     }
     let ref_png = load_reference_png(ref_path)
 
-    let theme = hero.theme.Theme.skin(.Dark, .BloodRed)
     let state = UiState {
-        palette: StudioPalette.dark_blood(theme)
+        palette: StudioPalette.for_stage(opts.initial_theme)
+        theme: opts.initial_theme
         main_slot
         pip_slot
         assets: move tab_infos

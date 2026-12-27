@@ -37,6 +37,7 @@ pub enum Msg {
     SelectScene(SceneSource)
     SetMode(RenderMode)
     SetLighting(StudioLighting)
+    ToggleTheme
     ToggleLightsDrawer
     ToggleHdriBg
     SetExposure(f32)
@@ -63,6 +64,7 @@ pub enum Msg {
 /// UI model shared between the native render loop and `ui.View` drawing.
 pub struct UiState {
     pub palette: StudioPalette
+    pub theme: StageTheme = .Obsidian
     pub main_slot: ui.ExternalSlot
     pub pip_slot: ui.ExternalSlot
     pub assets: Vec<AssetTabInfo> = []
@@ -141,30 +143,36 @@ priv fn lighting_swatch_colors(l: StudioLighting) -> (ui.Color, ui.Color, ui.Col
     }
 }
 
-/// Draw the top 44px dark-studio chrome bar.
+/// Draw the top 44px architectural Blood-style chrome bar with one-click Alabaster / Obsidian toggle.
 priv fn draw_top_bar(s: UiState, mut v: ui.View<Msg>) {
     let p = s.palette
     let bar_st = v.style(ui.Style { bg: .Some(p.chrome), border: .Some(p.border), border_w: 1.0 })
     let wordmark_st = v.style(ui.Style {
         color: .Some(p.text)
-        font: ui.Font { size_pt: 12.5, face: ui.FACE_BOLD, explicit_face: true, letter_spacing: 0.9 }
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_BOLD, explicit_face: true, letter_spacing: 1.4 }
     })
     let sep_st = v.style(ui.Style { bg: .Some(p.border) })
-    let gpu_box_st = v.style(ui.Style { bg: .Some(p.card), border: .Some(p.border), border_w: 1.0, radius: 6.0 })
-    let gpu_txt_st = v.style(ui.Style { color: .Some(p.muted), font: font_ui(10.5, ui.FACE_MEDIUM, true) })
+    let gpu_box_st = v.style(ui.Style { bg: .Some(p.card), border: .Some(p.border), border_w: 1.0, radius: 13.0 })
+    let gpu_txt_st = v.style(ui.Style { color: .Some(p.muted), font: font_ui(10.0, ui.FACE_MEDIUM, true) })
 
-    v.row("top_bar", ui.Box { w: .Fill, h: .Fixed(TOP_BAR_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: bar_st }) { mut v =>
-        v.row("brand", ui.Box { w: .Hug, h: .Fill, gap: 7.0, align: .Center }) { mut v =>
-            let emblem_st = v.style(ui.Style { bg: .Some(p.accent), radius: 6.0 })
-            v.row("emblem", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: emblem_st }) { mut v =>
-                studio_icon(mut v, "logo_ic", .Box, 13.0, p.accent_fg)
+    v.row("top_bar", ui.Box { w: .Fill, h: .Fixed(TOP_BAR_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: bar_st }) { mut v =>
+        v.row("brand", ui.Box { w: .Hug, h: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            let emblem_st = v.style(ui.Style {
+                bg: .Some(p.accent)
+                radius: 7.0
+                shadow_alpha: p.accent_glow_a
+                shadow_blur: 8.0
+                shadow_dy: 1.0
+            })
+            v.row("emblem", ui.Box { w: .Fixed(23.0), h: .Fixed(23.0), align: .Center, justify: .Center, style: emblem_st }) { mut v =>
+                studio_icon(mut v, "logo_ic", .Box, 12.5, p.accent_fg)
             }
             v.text("wordmark", "BLOOD BAY", wordmark_st)
         }
 
-        v.rect("sep1", ui.Box { w: .Fixed(1.0), h: .Fixed(20.0), style: sep_st })
+        v.rect("sep1", ui.Box { w: .Fixed(1.0), h: .Fixed(18.0), style: sep_st })
 
-        // Scene switcher strip (up to 3 discovered studio assets + live bbox3d sim)
+        // Clean architectural scene switcher pills
         v.row("scenes", ui.Box { w: .Hug, h: .Fill, gap: 5.0, align: .Center }) { mut v =>
             let max_tabs = std.num.min(s.assets.len(), 3u64)
             for i in 0..max_tabs {
@@ -174,13 +182,13 @@ priv fn draw_top_bar(s: UiState, mut v: ui.View<Msg>) {
                 studio_pill(mut v, "asset_$i", info.short_label, .Some(ic), if is_sel { .Active } else { .Neutral }, 26.0, p, .SelectScene(.Asset(i)))
             }
             let sim_sel = s.active_scene == .PhysicsSim
-            studio_pill(mut v, "sim_tab", "Monolith · bbox3d", .Some(.Zap), if sim_sel { .Active } else { .Neutral }, 26.0, p, .SelectScene(.PhysicsSim))
+            studio_pill(mut v, "sim_tab", "Monolith", .Some(.Zap), if sim_sel { .Active } else { .Neutral }, 26.0, p, .SelectScene(.PhysicsSim))
         }
 
         v.spacer("sp_mid", .Fill, .Hug)
 
-        // Render Mode segmented control
-        let seg_wrap = v.style(ui.Style { bg: .Some(p.bg), border: .Some(p.border), border_w: 1.0, radius: 7.0 })
+        // Render Mode segmented capsule
+        let seg_wrap = v.style(ui.Style { bg: .Some(p.bg), border: .Some(p.border), border_w: 1.0, radius: 14.0 })
         v.row("modes", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 2.0, align: .Center, pad: ui.Insets.all(2.0), style: seg_wrap }) { mut v =>
             let modes = [RenderMode.Pbr, .Wireframe, .Normals, .Bounds]
             for i in 0..4 {
@@ -190,15 +198,21 @@ priv fn draw_top_bar(s: UiState, mut v: ui.View<Msg>) {
             }
         }
 
-        v.rect("sep2", ui.Box { w: .Fixed(1.0), h: .Fixed(20.0), style: sep_st })
+        v.rect("sep2", ui.Box { w: .Fixed(1.0), h: .Fixed(18.0), style: sep_st })
 
+        // One-click Light (Alabaster) / Dark (Obsidian) Blood Theme toggle + viewport pills
         v.row("toggles", ui.Box { w: .Hug, h: .Fill, gap: 5.0, align: .Center }) { mut v =>
+            let (theme_ic, theme_lbl): (hero.theme.IconName, str) = match s.theme {
+                .Alabaster => (.Sun, "Alabaster")
+                .Obsidian => (.Moon, "Obsidian")
+            }
+            studio_pill(mut v, "theme_btn", theme_lbl, .Some(theme_ic), if s.theme == .Alabaster { .Active } else { .Neutral }, 26.0, p, .ToggleTheme)
             studio_pill(mut v, "tt", "Turn", .Some(.RotateCw), if s.turntable { .Active } else { .Neutral }, 26.0, p, .ToggleTurntable)
             studio_pill(mut v, "pip", "PiP", .Some(.Columns2), if s.show_pip { .Active } else { .Neutral }, 26.0, p, .TogglePip)
         }
 
-        v.row("gpu_pill", ui.Box { w: .Hug, h: .Fixed(24.0), gap: 5.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: gpu_box_st }) { mut v =>
-            studio_icon(mut v, "gpu_ic", .Cpu, 12.0, p.accent)
+        v.row("gpu_pill", ui.Box { w: .Hug, h: .Fixed(26.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: gpu_box_st }) { mut v =>
+            v.rect("gpu_dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: v.style(ui.Style { bg: .Some(p.accent), radius: 3.0 }) })
             v.text("gpu_txt", "${s.backend_label} · 4x", gpu_txt_st)
         }
     }
@@ -208,15 +222,15 @@ priv fn draw_top_bar(s: UiState, mut v: ui.View<Msg>) {
 priv fn draw_lighting_drawer(s: UiState, mut v: ui.View<Msg>) {
     let p = s.palette
     let drawer_st = v.style(ui.Style {
-        bg: .Some(srgb_ink(14, 17, 24, 0.90))
+        bg: .Some(p.glass)
         border: .Some(p.border_hi)
         border_w: 1.0
-        radius: 9.0
-        shadow_alpha: 0.42
-        shadow_blur: 18.0
-        shadow_dy: 4.0
+        radius: 12.0
+        shadow_alpha: p.shadow_a
+        shadow_blur: 20.0
+        shadow_dy: 5.0
     })
-    let title_st = v.style(ui.Style { color: .Some(p.text), font: font_ui(11.5, ui.FACE_SEMIBOLD) })
+    let title_st = v.style(ui.Style { color: .Some(p.text), font: font_ui(11.0, ui.FACE_SEMIBOLD) })
     let sub_st = v.style(ui.Style { color: .Some(p.subtle), font: font_ui(9.5, ui.FACE_REGULAR) })
 
     let presets = [
@@ -227,7 +241,7 @@ priv fn draw_lighting_drawer(s: UiState, mut v: ui.View<Msg>) {
         .NoirRim,
     ]
 
-    v.col("lights_drawer", ui.Box { w: .Fixed(214.0), h: .Hug, gap: 6.0, pad: ui.Insets.all(10.0), style: drawer_st }) { mut v =>
+    v.col("lights_drawer", ui.Box { w: .Fixed(214.0), h: .Hug, gap: 6.0, pad: ui.Insets.all(11.0), style: drawer_st }) { mut v =>
         v.row("ld_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
             studio_icon(mut v, "ld_ic", .Sun, 12.0, p.accent)
             section_label(mut v, "ld_lbl", "STUDIO LIGHTING", p)
@@ -240,22 +254,22 @@ priv fn draw_lighting_drawer(s: UiState, mut v: ui.View<Msg>) {
             let sel = s.lighting == rig
             let (c1, c2, c3) = lighting_swatch_colors(rig)
             let item_st = v.style(ui.Style {
-                bg: .Some(if sel { p.accent_soft } else { srgb_ink(22, 26, 36, 0.90) })
-                hover_bg: .Some(srgb_ink(32, 38, 52, 0.95))
+                bg: .Some(if sel { p.accent_soft } else { p.glass_item })
+                hover_bg: .Some(if sel { p.accent_soft_hover } else { p.glass_hover })
                 border: .Some(if sel { p.accent } else { p.border })
                 border_w: 1.0
-                radius: 6.0
+                radius: 8.0
             })
             let hit_st = v.style(ui.Style { color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear()) })
-            v.stack("rig_$i", ui.Box { w: .Fill, h: .Fixed(40.0), style: item_st }) { mut v =>
+            v.stack("rig_$i", ui.Box { w: .Fill, h: .Fixed(38.0), style: item_st }) { mut v =>
                 v.button_box("act", rig.label(), .Fill, .Fill, hit_st, .SetLighting(rig))
-                v.row("row", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+                v.row("row", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
                     v.decorative()
                     // Crisp 3-band studio softbox lighting preview swatch
-                    let sw_wrap = v.style(ui.Style { bg: .Some(c3), border: .Some(p.border_hi), border_w: 1.0, radius: 4.0, clip_children: true })
-                    v.row("sw", ui.Box { w: .Fixed(26.0), h: .Fixed(24.0), style: sw_wrap }) { mut v =>
-                        v.rect("b1", ui.Box { w: .Fixed(9.0), h: .Fill, style: v.style(ui.Style { bg: .Some(c1) }) })
-                        v.rect("b2", ui.Box { w: .Fixed(9.0), h: .Fill, style: v.style(ui.Style { bg: .Some(c2) }) })
+                    let sw_wrap = v.style(ui.Style { bg: .Some(c3), border: .Some(p.border_hi), border_w: 1.0, radius: 5.0, clip_children: true })
+                    v.row("sw", ui.Box { w: .Fixed(24.0), h: .Fixed(22.0), style: sw_wrap }) { mut v =>
+                        v.rect("b1", ui.Box { w: .Fixed(8.0), h: .Fill, style: v.style(ui.Style { bg: .Some(c1) }) })
+                        v.rect("b2", ui.Box { w: .Fixed(8.0), h: .Fill, style: v.style(ui.Style { bg: .Some(c2) }) })
                         v.rect("b3", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(c3) }) })
                     }
                     v.col("txts", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
@@ -274,27 +288,27 @@ priv fn draw_lighting_drawer(s: UiState, mut v: ui.View<Msg>) {
     }
 }
 
-/// Draw the sleek floating bottom studio pill bar overlaid on the viewport.
+/// Draw the sleek floating bottom studio pill capsule overlaid on the viewport.
 priv fn draw_floating_pill_bar(s: UiState, mut v: ui.View<Msg>) {
     let p = s.palette
     let pill_st = v.style(ui.Style {
-        bg: .Some(srgb_ink(14, 17, 25, 0.90))
+        bg: .Some(p.glass)
         border: .Some(p.border_hi)
         border_w: 1.0
-        radius: 10.0
-        shadow_alpha: 0.45
-        shadow_blur: 18.0
-        shadow_dy: 4.0
+        radius: 19.0
+        shadow_alpha: p.shadow_a
+        shadow_blur: 20.0
+        shadow_dy: 5.0
     })
     let sep_st = v.style(ui.Style { bg: .Some(p.border) })
     let az_deg = std.f32.rem_euclid(s.camera.azimuth * RAD_TO_DEG, 360.0)
 
     v.row("pill_bar", ui.Box { w: .Hug, h: .Fixed(38.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: pill_st }) { mut v =>
         studio_pill(mut v, "pb_lights", "Lights", .Some(.Sun), if s.show_lights { .Active } else { .Neutral }, 26.0, p, .ToggleLightsDrawer)
-        v.rect("ps1", ui.Box { w: .Fixed(1.0), h: .Fixed(18.0), style: sep_st })
-        mini_slider(mut v, "pb_rot", "Rotate", az_deg, 0.0, 360.0, 88.0, p) { deg => .SetAzimuthDeg(deg) }
-        mini_slider(mut v, "pb_exp", "Exposure", s.exposure, 0.45, 2.0, 78.0, p) { ev => .SetExposure(ev) }
-        v.rect("ps2", ui.Box { w: .Fixed(1.0), h: .Fixed(18.0), style: sep_st })
+        v.rect("ps1", ui.Box { w: .Fixed(1.0), h: .Fixed(16.0), style: sep_st })
+        mini_slider(mut v, "pb_rot", "Rotate", az_deg, 0.0, 360.0, 86.0, p) { deg => .SetAzimuthDeg(deg) }
+        mini_slider(mut v, "pb_exp", "Exposure", s.exposure, 0.45, 2.0, 76.0, p) { ev => .SetExposure(ev) }
+        v.rect("ps2", ui.Box { w: .Fixed(1.0), h: .Fixed(16.0), style: sep_st })
         studio_pill(mut v, "pb_bg", if s.hdri_bg { "HDRI bg" } else { "Studio bg" }, .Some(.Sparkles), if s.hdri_bg { .Active } else { .Neutral }, 26.0, p, .ToggleHdriBg)
         studio_pill(mut v, "pb_rst", "Reset", .Some(.RotateCcw), .Neutral, 26.0, p, .ResetCamera)
         let pin_tone: PillTone = if s.pin.active { .Primary } else if s.pin_mode { .Active } else { .Neutral }
@@ -372,19 +386,19 @@ priv fn draw_viewport(s: UiState, mut v: ui.View<Msg>) {
                 if s.show_pip {
                     v.col("pip_anchor", ui.Box { w: .Hug, h: .Fill, justify: .End }) { mut v =>
                         let pip_frame_st = v.style(ui.Style {
-                            bg: .Some(srgb_ink(13, 16, 23, 0.94))
+                            bg: .Some(p.glass)
                             border: .Some(p.border_hi)
                             border_w: 1.0
-                            radius: 8.0
+                            radius: 10.0
                             clip_children: true
-                            shadow_alpha: 0.45
-                            shadow_blur: 16.0
+                            shadow_alpha: p.shadow_a
+                            shadow_blur: 18.0
                             shadow_dy: 4.0
                         })
-                        let pip_hdr_st = v.style(ui.Style { bg: .Some(srgb_ink(19, 23, 33)), border: .Some(p.border), border_w: 1.0 })
+                        let pip_hdr_st = v.style(ui.Style { bg: .Some(p.chrome), border: .Some(p.border), border_w: 1.0 })
                         let pip_lbl_st = v.style(ui.Style {
                             color: .Some(p.muted)
-                            font: ui.Font { size_pt: 9.5, face: ui.FACE_SEMIBOLD, explicit_face: true, letter_spacing: 0.6 }
+                            font: ui.Font { size_pt: 9.0, face: ui.FACE_SEMIBOLD, explicit_face: true, letter_spacing: 0.9 }
                         })
                         let pip_tag = if s.pip_is_png {
                             "REF · TARGET PNG"
@@ -412,16 +426,15 @@ priv fn draw_viewport(s: UiState, mut v: ui.View<Msg>) {
     }
 }
 
-/// Draw the 320x616 right Agent Review & Inspector Rail.
+/// Draw the 320x616 architectural Blood-style Inspector Rail (clean 1px hairlines, zero boxed clutter).
 priv fn draw_inspector_rail(s: UiState, mut v: ui.View<Msg>) {
     let p = s.palette
     let rail_st = v.style(ui.Style { bg: .Some(p.panel), border: .Some(p.border), border_w: 1.0 })
-    let card_st = v.style(ui.Style { bg: .Some(p.card), border: .Some(p.border), border_w: 1.0, radius: 8.0 })
-    let title_st = v.style(ui.Style { color: .Some(p.text), font: font_ui(13.0, ui.FACE_SEMIBOLD) })
-    let mono_st = v.style(ui.Style { color: .Some(p.muted), font: font_ui(11.0, ui.FACE_REGULAR, true) })
-    let val_st = v.style(ui.Style { color: .Some(p.text), font: font_ui(11.0, ui.FACE_MEDIUM, true) })
-    let chip_accent_st = v.style(ui.Style { bg: .Some(p.accent_soft), border: .Some(p.accent), border_w: 1.0, radius: 5.0 })
-    let chip_txt_st = v.style(ui.Style { color: .Some(p.text), font: font_ui(10.0, ui.FACE_SEMIBOLD, true) })
+    let title_st = v.style(ui.Style { color: .Some(p.text), font: font_ui(14.5, ui.FACE_SEMIBOLD) })
+    let mono_st = v.style(ui.Style { color: .Some(p.muted), font: font_ui(10.5, ui.FACE_REGULAR, true) })
+    let val_st = v.style(ui.Style { color: .Some(p.text), font: font_ui(10.5, ui.FACE_MEDIUM, true) })
+    let chip_accent_st = v.style(ui.Style { bg: .Some(p.accent_soft), border: .Some(p.accent), border_w: 1.0, radius: 10.0 })
+    let chip_txt_st = v.style(ui.Style { color: .Some(p.accent_text), font: font_ui(9.5, ui.FACE_SEMIBOLD, true) })
 
     let (asset_name, fmt_badge, digest_s, stat_line) = match s.active_scene {
         .PhysicsSim => (
@@ -441,28 +454,30 @@ priv fn draw_inspector_rail(s: UiState, mut v: ui.View<Msg>) {
         }
     }
 
-    v.col("rail", ui.Box { w: .Fixed(RAIL_W), h: .Fixed(VP_H.to_f32()), gap: 10.0, pad: ui.Insets.all(12.0), style: rail_st }) { mut v =>
-        // 1. Asset & Live Hot-Reload Card
-        v.col("asset_card", ui.Box { w: .Fill, h: .Hug, gap: 7.0, pad: ui.Insets.all(11.0), style: card_st }) { mut v =>
+    v.col("rail", ui.Box { w: .Fixed(RAIL_W), h: .Fixed(VP_H.to_f32()), style: rail_st }) { mut v =>
+        // 1. Asset & Live Watch architectural section
+        v.col("asset_sec", ui.Box { w: .Fill, h: .Hug, gap: 7.0, pad: ui.Insets.xy(16.0, 14.0) }) { mut v =>
             v.row("ac_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                section_label(mut v, "ac_lbl", "ASSET & LIVE WATCH", p)
+                section_label(mut v, "ac_lbl", "ASSET · LIVE WATCH", p)
                 v.spacer("ac_sp", .Fill, .Hug)
-                v.row("fmt_chip", ui.Box { w: .Hug, h: .Fixed(19.0), align: .Center, pad: ui.Insets.xy(7.0, 0.0), style: chip_accent_st }) { mut v =>
+                v.row("fmt_chip", ui.Box { w: .Hug, h: .Fixed(19.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: chip_accent_st }) { mut v =>
                     v.text("fmt_t", fmt_badge, chip_txt_st)
                 }
             }
             v.text("ac_name", asset_name, title_st)
             v.text("ac_stats", stat_line, mono_st)
-            v.row("ac_meta", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                studio_icon(mut v, "sha_ic", .Hash, 12.0, p.subtle)
+            v.row("ac_meta", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, pad: ui.Insets { top: 2.0 } }) { mut v =>
+                studio_icon(mut v, "sha_ic", .Hash, 11.5, p.subtle)
                 v.text("sha_val", digest_s, mono_st)
                 v.spacer("sha_sp", .Fill, .Hug)
                 studio_pill(mut v, "reload_btn", "Reload", .Some(.RefreshCw), .Neutral, 24.0, p, .ReloadNow)
             }
         }
 
-        // 2. 3D Defect Pin Card
-        v.col("pin_card", ui.Box { w: .Fill, h: .Hug, gap: 7.0, pad: ui.Insets.all(11.0), style: card_st }) { mut v =>
+        hairline_h(mut v, "rail_div_1", p)
+
+        // 2. 3D Defect Pin architectural section
+        v.col("pin_sec", ui.Box { w: .Fill, h: .Hug, gap: 7.0, pad: ui.Insets.xy(16.0, 14.0) }) { mut v =>
             v.row("pc_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                 section_label(mut v, "pc_lbl", "3D DEFECT PIN", p)
                 v.spacer("pc_sp", .Fill, .Hug)
@@ -470,18 +485,18 @@ priv fn draw_inspector_rail(s: UiState, mut v: ui.View<Msg>) {
                 v.rect("pin_dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: pin_dot_st })
             }
             let pos_txt = if s.pin.active {
-                "Pos  (${fmt_fixed(s.pin.world_pos.x, 3)}, ${fmt_fixed(s.pin.world_pos.y, 3)}, ${fmt_fixed(s.pin.world_pos.z, 3)})"
+                "XYZ  (${fmt_fixed(s.pin.world_pos.x, 3)}, ${fmt_fixed(s.pin.world_pos.y, 3)}, ${fmt_fixed(s.pin.world_pos.z, 3)})"
             } else {
-                "Pos  Right-click viewport or Pin Surface"
+                "XYZ  Right-click viewport or Pin Surface"
             }
             let nrm_txt = if s.pin.active {
-                "Nrm  (${fmt_fixed(s.pin.surface_normal.x, 2)}, ${fmt_fixed(s.pin.surface_normal.y, 2)}, ${fmt_fixed(s.pin.surface_normal.z, 2)})"
+                "NRM  (${fmt_fixed(s.pin.surface_normal.x, 2)}, ${fmt_fixed(s.pin.surface_normal.y, 2)}, ${fmt_fixed(s.pin.surface_normal.z, 2)})"
             } else {
-                "Cam  Target (${fmt_fixed(s.camera.target.x, 2)}, ${fmt_fixed(s.camera.target.y, 2)}, ${fmt_fixed(s.camera.target.z, 2)})"
+                "CAM  Target (${fmt_fixed(s.camera.target.x, 2)}, ${fmt_fixed(s.camera.target.y, 2)}, ${fmt_fixed(s.camera.target.z, 2)})"
             }
             v.text("pin_pos", pos_txt, val_st)
             v.text("pin_nrm", nrm_txt, mono_st)
-            v.row("pin_btns", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.row("pin_btns", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, pad: ui.Insets { top: 2.0 } }) { mut v =>
                 studio_pill(mut v, "pin_ctr", "Pin Surface", .Some(.MapPin), if s.pin.active { .Active } else { .Neutral }, 25.0, p, .PinCenter)
                 studio_pill(mut v, "pin_clr", "Clear", .Some(.X), .Neutral, 25.0, p, .ClearPin)
                 v.spacer("pin_sp", .Fill, .Hug)
@@ -489,8 +504,10 @@ priv fn draw_inspector_rail(s: UiState, mut v: ui.View<Msg>) {
             }
         }
 
-        // 3. One-Click Agent Feedback Loop Card
-        v.col("fb_card", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(11.0), style: card_st }) { mut v =>
+        hairline_h(mut v, "rail_div_2", p)
+
+        // 3. One-Click Agent Feedback Loop architectural section
+        v.col("fb_sec", ui.Box { w: .Fill, h: .Fill, gap: 9.0, pad: ui.Insets.xy(16.0, 14.0) }) { mut v =>
             v.row("fb_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                 section_label(mut v, "fb_lbl", "AGENT FEEDBACK LOOP", p)
                 v.spacer("fb_sp", .Fill, .Hug)
@@ -511,26 +528,26 @@ priv fn draw_inspector_rail(s: UiState, mut v: ui.View<Msg>) {
                 font: font_ui(11.5, ui.FACE_REGULAR)
                 color: .Some(p.text)
                 caret_ink: .Some(p.accent)
-                bg: .Some(p.bg)
+                bg: .Some(p.card)
                 border: .Some(p.border_hi)
                 border_w: 1.0
-                radius: 6.0
-                pad: ui.Insets.xy(10.0, 6.0)
+                radius: 8.0
+                pad: ui.Insets.xy(11.0, 6.0)
             })
             v.field("note_in", "Defect note", s.note, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: field_st }) { move txt => .SetNote(move txt) }
 
             studio_cta(mut v, "send_cta", "Send to Agent", .Send, p, .SendToAgent)
 
-            let receipt_bg = if s.feedback_count > 0 { p.success_soft } else { p.bg }
+            let receipt_bg = if s.feedback_count > 0 { p.success_soft } else { p.card }
             let receipt_bd = if s.feedback_count > 0 { p.success } else { p.border }
-            let receipt_st = v.style(ui.Style { bg: .Some(receipt_bg), border: .Some(receipt_bd), border_w: 1.0, radius: 6.0 })
+            let receipt_st = v.style(ui.Style { bg: .Some(receipt_bg), border: .Some(receipt_bd), border_w: 1.0, radius: 9.0 })
             let r_title_st = v.style(ui.Style {
                 color: .Some(if s.feedback_count > 0 { p.success } else { p.muted })
-                font: font_ui(10.5, ui.FACE_SEMIBOLD, true)
+                font: font_ui(10.0, ui.FACE_SEMIBOLD, true)
             })
-            let r_sub_st = v.style(ui.Style { color: .Some(p.text), font: font_ui(10.5, ui.FACE_REGULAR, true) })
+            let r_sub_st = v.style(ui.Style { color: .Some(p.text), font: font_ui(10.5, ui.FACE_MEDIUM, true) })
 
-            v.col("receipt", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets.all(8.0), style: receipt_st }) { mut v =>
+            v.col("receipt", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets.all(10.0), style: receipt_st }) { mut v =>
                 if s.feedback_count > 0 {
                     let clip_s = if s.clipboard_ok { "Packet #${s.feedback_count} · Prompt Copied" } else { "Packet #${s.feedback_count} · Written" }
                     v.row("r_top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
@@ -541,7 +558,7 @@ priv fn draw_inspector_rail(s: UiState, mut v: ui.View<Msg>) {
                     v.text("r_png", s.last_feedback_snap, mono_st)
                 } else {
                     v.row("r_top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                        studio_icon(mut v, "clip_ic", .Terminal, 13.0, p.muted)
+                        studio_icon(mut v, "clip_ic", .Terminal, 12.5, p.muted)
                         v.text("r_hdr", "AGENT CONTRACT READY", r_title_st)
                     }
                     v.text("r_line1", "Writes .blood-bay/feedback.json + PNG", mono_st)
@@ -583,7 +600,7 @@ priv fn draw_bottom_timeline(s: UiState, mut v: ui.View<Msg>) {
             studio_scrubber(mut v, "scrubber", s.frame, s.max_frames, 868.0, p) { f => .ScrubFrame(f) }
         }
 
-        let counter_st = v.style(ui.Style { bg: .Some(p.card), border: .Some(p.border), border_w: 1.0, radius: 6.0 })
+        let counter_st = v.style(ui.Style { bg: .Some(p.card), border: .Some(p.border), border_w: 1.0, radius: 10.0 })
         v.col("frame_box", ui.Box { w: .Fixed(116.0), h: .Fixed(38.0), gap: 1.0, align: .Center, justify: .Center, style: counter_st }) { mut v =>
             v.text("f_val", frame_txt, val_st)
             v.text("f_ms", "${fmt_fixed(s.render_ms, 1)} ms", sub_st)
@@ -594,7 +611,8 @@ priv fn draw_bottom_timeline(s: UiState, mut v: ui.View<Msg>) {
 /// Draw the full Blood Bay application frame.
 pub fn draw_blood_bay(s: UiState, mut v: ui.View<Msg>) {
     let root_st = v.style(ui.Style { bg: .Some(s.palette.bg) })
-    v.col("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+    let root_key = match s.theme { .Alabaster => "root_alabaster", .Obsidian => "root_obsidian" }
+    v.col(root_key, ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         draw_top_bar(s, mut v)
         v.row("workspace", ui.Box { w: .Fill, h: .Fixed(VP_H.to_f32()) }) { mut v =>
             draw_viewport(s, mut v)
@@ -606,6 +624,7 @@ pub fn draw_blood_bay(s: UiState, mut v: ui.View<Msg>) {
         v.key(.Char(51), ui.Mods {}, .SetMode(.Normals))
         v.key(.Char(52), ui.Mods {}, .SetMode(.Bounds))
         v.key(.Char(32), ui.Mods {}, .TogglePlay)
+        v.key(.Char(100), ui.Mods {}, .ToggleTheme)
         v.key(.Char(108), ui.Mods {}, .ToggleLightsDrawer)
         v.key(.Char(104), ui.Mods {}, .ToggleHdriBg)
         v.key(.Char(116), ui.Mods {}, .ToggleTurntable)
@@ -631,6 +650,11 @@ pub fn update_blood_bay(mut s: UiState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) 
         }
         .SetLighting(l) => {
             s.lighting = l
+            s.scene_dirty = true
+        }
+        .ToggleTheme => {
+            s.theme = match s.theme { .Obsidian => .Alabaster, .Alabaster => .Obsidian }
+            s.palette = StudioPalette.for_stage(s.theme)
             s.scene_dirty = true
         }
         .ToggleLightsDrawer => {
