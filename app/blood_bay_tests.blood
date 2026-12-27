@@ -231,12 +231,12 @@ test "mcp server bridge collapse, repair, settle, and glb roundtrip" {
         {"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}
         """
         let .Some(init_r) = session.handle_request_cpu(q_init) else { assert false; return }
-        assert init_r.contains("blood-bay") && init_r.contains("0.2.0")
+        assert init_r.contains("blood-bay") && init_r.contains("0.3.0")
         let q_list = """
         {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
         """
         let .Some(list_r) = session.handle_request_cpu(q_list) else { assert false; return }
-        assert list_r.contains("world_reset") && list_r.contains("spawn_part") && list_r.contains("step_physics") && list_r.contains("export_glb")
+        assert list_r.contains("world_reset") && list_r.contains("spawn_part") && list_r.contains("step_physics") && list_r.contains("export_glb") && list_r.contains("verify_diff")
 
         // 2. Spawn an UNSUPPORTED cantilevered bridge deck (only left pier; missing right pier -> guaranteed collapse!)
         let q_rst = """
@@ -316,5 +316,113 @@ test "mcp server bridge collapse, repair, settle, and glb roundtrip" {
         """
         let _ = session.handle_request_cpu(q_rem)
         assert session.world.parts.len() == 5
+    }
+}
+
+priv fn make_test_studio_rgba(w: u32, h: u32, box_x: u32, box_y: u32, box_w: u32, box_h: u32, cr: u8, cg: u8, cb: u8) -> Vec<u8> {
+    let out = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 255u8)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let idx = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            let inside = x >= box_x && x < box_x + box_w && y >= box_y && y < box_y + box_h
+            if inside {
+                out[idx] = cr
+                out[idx + 1] = cg
+                out[idx + 2] = cb
+            } else {
+                out[idx] = 236u8
+                out[idx + 1] = 234u8
+                out[idx + 2] = 228u8
+            }
+        }
+    }
+    out
+}
+
+test "visual diff reports 0% on identical frames and tightly tracks moved region" {
+    let before = make_test_studio_rgba(128u32, 96u32, 30u32, 24u32, 20u32, 16u32, 120u8, 130u8, 145u8)
+    let same = make_test_studio_rgba(128u32, 96u32, 30u32, 24u32, 20u32, 16u32, 120u8, 130u8, 145u8)
+    let (rep_same, _) = compute_visual_diff_rgba(before.view_of(), same.view_of(), 128u32, 96u32, "a.png", "b.png", "d0.png")?
+    assert rep_same.changed_pct == 0.0
+    assert rep_same.max_delta == 0
+    assert rep_same.changed_bbox_px is .None
+    assert !rep_same.target_moved
+    assert rep_same.background_quiet
+
+    // Deliberately move/repair target part from x=30..50 to x=44..64 while studio background stays identical
+    let after_moved = make_test_studio_rgba(128u32, 96u32, 44u32, 24u32, 20u32, 16u32, 220u8, 31u8, 58u8)
+    let (rep_moved, overlay) = compute_visual_diff_rgba(before.view_of(), after_moved.view_of(), 128u32, 96u32, "a.png", "c.png", "d1.png")?
+    assert rep_moved.changed_pct > 1.0
+    assert rep_moved.max_delta > 100
+    assert rep_moved.target_moved
+    assert rep_moved.background_quiet
+    assert overlay.len() == 128u64 * 96u64 * 4
+    let .Some(bb) = rep_moved.changed_bbox_px else { assert false; return }
+    assert bb.x == 30u32 && bb.y == 24u32 && bb.w == 34u32 && bb.h == 16u32
+
+    // Full-frame background shift must fail background_quiet
+    let shifted_bg = Vec.filled<u8>(128u64 * 96u64 * 4, 30u8)
+    let (rep_shift, _) = compute_visual_diff_rgba(before.view_of(), shifted_bg.view_of(), 128u32, 96u32, "a.png", "s.png", "d2.png")?
+    assert !rep_shift.background_quiet
+}
+
+test "mcp verify_diff tool and reproducible feedback replay roundtrip" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-bay-v03")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // 1. Verify FeedbackPacket persists exact replay camera (yaw, pitch, dist, target), part_id, frame, theme, lighting, sim_seed
+        let cam = OrbitCamera { target: vec3(-0.15, 0.42, 0.20), azimuth: 0.52, elevation: 0.48, distance: 3.85, fov_deg: 38.0 }
+        let pin = DefectPin { active: true, part_id: "pier_center", world_pos: vec3(0.0, 0.85, 0.0), surface_normal: vec3(0.0, 1.0, 0.0) }
+        let replay = ReplayState { theme: .Alabaster, lighting: .NoirRim, exposure: 1.24, hdri_bg: true, sim_seed: 42u64 }
+        let pkt = make_feedback_packet(
+            1, "examples/studio_assets/synth_deck.glb", .Glb, "abcdef0123456789", 1, 72, 1.2, false,
+            .Pbr, cam, pin, .Material, "Check repaired bevel", ".blood-bay/snapshots/review-001.png", replay,
+        )
+        let px = make_test_studio_rgba(64u32, 48u32, 16u32, 12u32, 14u32, 12u32, 90u8, 95u8, 105u8)
+        let (json_path, _) = write_feedback_bundle(tmp.path(), pkt, px.view_of(), 64u32, 48u32)?
+        let reloaded = load_feedback_packet(json_path)?
+        assert reloaded.theme == "alabaster"
+        assert reloaded.lighting == "noir"
+        assert reloaded.hdri_bg
+        assert reloaded.sim_seed == 42u64
+        assert reloaded.frame == 72u64
+        assert reloaded.part_id is .Some(_)
+        let rcam = reloaded.to_camera()
+        assert std.f32.abs(rcam.distance - 3.85) < 0.01
+        assert std.f32.abs(rcam.target.y - 0.42) < 0.01
+
+        // 2. Verify MCP verify_diff on unchanged PNGs -> changed_pct == 0.0, background_quiet == true
+        let p_before = std.path.join(tmp.path(), "before.png")
+        let p_same = std.path.join(tmp.path(), "same.png")
+        let p_after = std.path.join(tmp.path(), "after.png")
+        let p_diff_quiet = std.path.join(tmp.path(), "diff_quiet.png")
+        let p_diff_moved = std.path.join(tmp.path(), "diff_moved.png")
+        let enc_b = image.png_encode(image.Image { w: 64u32, h: 48u32, pixels: px.clone() })?
+        let px_after = make_test_studio_rgba(64u32, 48u32, 24u32, 14u32, 14u32, 12u32, 220u8, 31u8, 58u8)
+        let enc_a = image.png_encode(image.Image { w: 64u32, h: 48u32, pixels: move px_after })?
+        std.sys.Fs.write_atomic(p_before, enc_b.view_of())?
+        std.sys.Fs.write_atomic(p_same, enc_b.view_of())?
+        std.sys.Fs.write_atomic(p_after, enc_a.view_of())?
+
+        let session = McpSession.open(.StudioFloor)?
+        let req_same = "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"verify_diff\",\"arguments\":{\"before_png\":\"${p_before.replace("\\", "\\\\")}\",\"after_png\":\"${p_same.replace("\\", "\\\\")}\",\"out_diff_png\":\"${p_diff_quiet.replace("\\", "\\\\")}\"}}}"
+        let .Some(r_same) = session.handle_request_cpu(req_same) else { assert false; return }
+        let d_same = std.json.decode<VisualDiffReport>(mcp_extract_tool_text(r_same))?
+        assert d_same.changed_pct == 0.0
+        assert d_same.background_quiet
+        assert !d_same.target_moved
+
+        // 3. Verify MCP verify_diff on modified PNGs -> changed_pct > 0, tight bbox, target_moved == true, overlay written
+        let req_moved = "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"verify_diff\",\"arguments\":{\"before_png\":\"${p_before.replace("\\", "\\\\")}\",\"after_png\":\"${p_after.replace("\\", "\\\\")}\",\"out_diff_png\":\"${p_diff_moved.replace("\\", "\\\\")}\"}}}"
+        let .Some(r_moved) = session.handle_request_cpu(req_moved) else { assert false; return }
+        let d_moved = std.json.decode<VisualDiffReport>(mcp_extract_tool_text(r_moved))?
+        assert d_moved.changed_pct > 1.0
+        assert d_moved.target_moved
+        assert d_moved.background_quiet
+        let .Some(bb) = d_moved.changed_bbox_px else { assert false; return }
+        assert bb.x == 16u32 && bb.y == 12u32 && bb.w == 22u32 && bb.h == 14u32
+        let diff_bytes = std.sys.Fs.read(p_diff_moved)?
+        assert diff_bytes.len() > 64 && diff_bytes[0] == 137u8 && diff_bytes[1] == 80u8
     }
 }

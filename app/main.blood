@@ -25,6 +25,8 @@ pub struct CliOptions {
     pub video_dir: str = ""
     pub video_frames: u64 = 900
     pub feedback_base_dir: str = "."
+    pub verify_replay_path: str = ""
+    pub out_diff_path: str = ".blood-bay/replay-diff.png"
     pub run_mcp: bool = false
     pub show_help: bool = false
 }
@@ -101,6 +103,12 @@ pub fn parse_cli(args: [str]) -> CliOptions {
         } else if a == "--feedback-dir" && i + 1 < args.len() {
             i += 1
             opts.feedback_base_dir = args[i].clone()
+        } else if a == "--verify-replay" && i + 1 < args.len() {
+            i += 1
+            opts.verify_replay_path = args[i].clone()
+        } else if a == "--out-diff" && i + 1 < args.len() {
+            i += 1
+            opts.out_diff_path = args[i].clone()
         } else if a == "--lights" {
             opts.show_lights = true
         } else if a == "--no-lights" {
@@ -377,13 +385,26 @@ priv fn render_and_upload(
     main_px
 }
 
+priv struct ReplayBookmark {
+    asset_path: str
+    camera: OrbitCamera
+    frame: u64
+    mode: RenderMode
+    theme: StageTheme
+    lighting: StudioLighting
+    exposure: f32
+    hdri_bg: bool
+    snap_rel: str
+    before_rgba: Vec<u8>
+}
+
 priv fn dispatch_feedback(
     base_dir: str,
     sh: ui.Window,
     mut state: UiState,
     loaded: [LoadedAssetEntry],
     viewport_rgba: [u8],
-) needs { ui.WindowHost, std.sys.Fs } {
+) -> Option<ReplayBookmark> needs { ui.WindowHost, std.sys.Fs } {
     state.feedback_count += 1
     let id = state.feedback_count
     let (asset_name, fmt, sha) = match state.active_scene {
@@ -397,19 +418,101 @@ priv fn dispatch_feedback(
         }
     }
     let snap_rel = ".blood-bay/snapshots/review-${fmt_u64_pad3(id)}.png"
+    let replay = ReplayState {
+        theme: state.theme
+        lighting: state.lighting
+        exposure: state.exposure
+        hdri_bg: state.hdri_bg
+        sim_seed: 1u64
+    }
     let pkt = make_feedback_packet(
         id, asset_name, fmt, sha, state.reload_count + 1,
         state.frame, state.frame.to_f32() / 60.0,
         state.active_scene == .PhysicsSim,
-        state.mode, state.camera, state.pin, state.category, state.note, snap_rel,
+        state.mode, state.camera, state.pin, state.category, state.note, snap_rel, replay,
     )
     let prompt = pkt.agent_prompt.clone()
     let write_res: Option<(str, str)> = try { write_feedback_bundle(base_dir, pkt, viewport_rgba, VP_W, VP_H)? }
     if write_res is .Some((json_p, _snap_p)) {
         state.last_feedback_json = json_p
-        state.last_feedback_snap = snap_rel
+        state.last_feedback_snap = snap_rel.clone()
+        state.last_diff_summary = ""
         state.clipboard_ok = sh.clipboard_write(prompt)
+        let before_copy: Vec<u8> = Vec.with_capacity(viewport_rgba.len())
+        for b in viewport_rgba { before_copy.push(b) }
+        return .Some(ReplayBookmark {
+            asset_path: asset_name
+            camera: state.camera
+            frame: state.frame
+            mode: state.mode
+            theme: state.theme
+            lighting: state.lighting
+            exposure: state.exposure
+            hdri_bg: state.hdri_bg
+            snap_rel
+            before_rgba: move before_copy
+        })
     }
+    .None
+}
+
+priv fn run_hot_reload_replay_diff(
+    base_dir: str,
+    renderer: StudioRenderer,
+    mut sh: ui.Window,
+    mut state: UiState,
+    loaded: [LoadedAssetEntry],
+    sim: PhysicsSim,
+    ref_png: Option<(Vec<u8>, u32, u32)>,
+    bm: ReplayBookmark,
+) needs { bgpu.Gpu, std.Log, ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    state.camera = bm.camera
+    state.frame = bm.frame
+    state.mode = bm.mode
+    state.theme = bm.theme
+    state.palette = StudioPalette.for_stage(bm.theme)
+    state.lighting = bm.lighting
+    state.exposure = bm.exposure
+    state.hdri_bg = bm.hdri_bg
+    let after_px = render_and_upload(renderer, mut sh, mut state, loaded, sim, ref_png) catch {
+        bgpu.Error { message, .. } => {
+            std.sys.Stdio.eprintln("replay diff render warning: $message")
+            return
+        }
+    }
+    let diff_rel = ".blood-bay/snapshots/diff-${fmt_u64_pad3(state.reload_count)}.png"
+    let diff_abs = std.path.join(base_dir, diff_rel)
+    let (rep, overlay_px) = compute_visual_diff_rgba(
+        bm.before_rgba.view_of(),
+        after_px.view_of(),
+        VP_W,
+        VP_H,
+        bm.snap_rel,
+        "hot_reload_rev_${state.reload_count}",
+        diff_rel,
+    ) catch {
+        AssetError { message } => {
+            std.sys.Stdio.eprintln("replay diff warning: $message")
+            return
+        }
+    }
+    let img = image.Image { w: VP_W, h: VP_H, pixels: move overlay_px }
+    if (try image.png_encode(img)).ok() is .Some(png) {
+        std.sys.Fs.write_atomic(diff_abs, png.view_of()) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("replay diff PNG write warning: $diff_abs")
+        }
+    }
+    let raw_diff_json = std.json.encode(rep)
+    let pretty_diff = std.json.format_pretty(raw_diff_json) catch { std.json.Bad { .. } => raw_diff_json }
+    let diff_json_path = std.path.join(std.path.join(base_dir, ".blood-bay"), "diff.json")
+    std.sys.Fs.write_atomic(diff_json_path, pretty_diff) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("replay diff JSON write warning: $diff_json_path")
+    }
+    let quiet_s = if rep.background_quiet { "quiet" } else { "shifted" }
+    let pct_s = ""
+    pct_s.push_f32_ties_even(rep.changed_pct, 2)
+    state.last_diff_summary = "DIFF ${pct_s}% · $quiet_s · max=${rep.max_delta}"
+    state.last_diff_png = diff_rel
 }
 
 priv fn reload_active_asset(
@@ -449,7 +552,10 @@ priv fn reload_active_asset(
 
 priv fn find_asset_idx(loaded: [LoadedAssetEntry], substr: str) -> u64 {
     for i in 0..loaded.len() {
-        if loaded[i].scene.name.contains(substr) { return i }
+        let sc = loaded[i].scene
+        if sc.name.contains(substr) || sc.path == substr || substr.ends_with(sc.name) {
+            return i
+        }
     }
     0
 }
@@ -602,6 +708,8 @@ priv fn run_app(opts: CliOptions) -> u8 needs { bgpu.Gpu, std.Log, ui.WindowHost
         help.push("  --pin              Auto-pin surface point for defect review\n")
         help.push("  --send-feedback    Write .blood-bay/feedback.json + snapshot PNG\n")
         help.push("  --mcp              Run embedded MCP / JSON-RPC 2.0 stdio physics & assembly server\n")
+        help.push("  --verify-replay F  Headlessly replay camera/stage from feedback.json and emit visual diff\n")
+        help.push("  --out-diff PNG     Output diff overlay PNG for --verify-replay (default: .blood-bay/replay-diff.png)\n")
         help.push("  --snap OUT.png     Render window-only headless 1280x720 screenshot and exit\n")
         help.push("  --video-dir DIR    Render headless 60 FPS demo PNG sequence and exit\n")
         help.push("  --frames N         Frame count for --video-dir (default: 900 = 15s @ 60 FPS)\n")
@@ -699,7 +807,7 @@ priv fn run_app(opts: CliOptions) -> u8 needs { bgpu.Gpu, std.Log, ui.WindowHost
     }
     apply_camera_preset(mut state, loaded.view_of(), sim)
 
-    let is_headless = !opts.snap_path.is_empty() || !opts.video_dir.is_empty()
+    let is_headless = !opts.snap_path.is_empty() || !opts.video_dir.is_empty() || !opts.verify_replay_path.is_empty()
     let surf_mode: ui.SurfaceMode = if is_headless { .Headless { scale: .Scale1x } } else { .Standard {} }
     let sh = ui.Window.open(WIN_W.to_f32(), WIN_H.to_f32(), "Blood Bay", .Dark, surf_mode)
     if !sh.is_open() {
@@ -709,6 +817,108 @@ priv fn run_app(opts: CliOptions) -> u8 needs { bgpu.Gpu, std.Log, ui.WindowHost
     defer sh.close()
     let scene = ui.Scene.open<Msg>(1024, WIN_W.to_f32(), WIN_H.to_f32())
     defer scene.close()
+
+    if !opts.verify_replay_path.is_empty() {
+        let saved = load_feedback_packet(opts.verify_replay_path) catch {
+            AssetError { message } => {
+                std.sys.Stdio.eprintln("replay load failed: $message")
+                return 2
+            }
+        }
+        state.camera = saved.to_camera()
+        state.mode = parse_mode_str(saved.mode)
+        state.theme = parse_theme_str(saved.theme)
+        state.palette = StudioPalette.for_stage(state.theme)
+        state.lighting = parse_lighting_str(saved.lighting)
+        state.exposure = std.f32.clamp(saved.exposure, 0.45, 2.2)
+        state.hdri_bg = saved.hdri_bg
+        state.frame = std.num.min(saved.frame, 299u64)
+        if saved.sim_active {
+            state.active_scene = .PhysicsSim
+            sim.ensure_frame(state.frame) catch {
+                err => {
+                    std.sys.Stdio.eprintln("replay physics error: ${world_error_name(err)}")
+                    return 2
+                }
+            }
+        } else {
+            let aidx = find_asset_idx(loaded.view_of(), saved.asset)
+            state.active_scene = .Asset(aidx)
+        }
+        if saved.pin is .Some(pp) {
+            let pid = saved.part_id ?? ""
+            let pb = Aabb.empty()
+            if !pid.is_empty() && state.active_scene is .Asset(aidx) && aidx < loaded.len() {
+                let time_s = state.frame.to_f32() / 60.0
+                for sub in loaded[aidx].scene.submeshes {
+                    if sub.name == pid {
+                        let wm = loaded[aidx].scene.eval_submesh_transform(sub, time_s)
+                        pb.include(wm.transform_point(sub.local_bounds.min))
+                        pb.include(wm.transform_point(sub.local_bounds.max))
+                    }
+                }
+            }
+            state.pin = DefectPin {
+                active: true
+                part_id: pid
+                part_bounds: pb
+                world_pos: vec3(pp.world_pos.x, pp.world_pos.y, pp.world_pos.z)
+                surface_normal: vec3(pp.surface_normal.x, pp.surface_normal.y, pp.surface_normal.z)
+                screen_u: pp.screen_u
+                screen_v: pp.screen_v
+            }
+        }
+        let _ = render_and_upload(renderer, mut sh, mut state, loaded.view_of(), sim, ref_png) catch {
+            bgpu.Error { message, .. } => {
+                std.sys.Stdio.eprintln("replay warmup failed: $message")
+                return 2
+            }
+        }
+        let after_px = render_and_upload(renderer, mut sh, mut state, loaded.view_of(), sim, ref_png) catch {
+            bgpu.Error { message, .. } => {
+                std.sys.Stdio.eprintln("replay render failed: $message")
+                return 2
+            }
+        }
+        let before_path = std.path.join(opts.feedback_base_dir, saved.snapshot_png)
+        let after_tmp = std.path.join(opts.feedback_base_dir, ".blood-bay/replay-after.png")
+        if (try std.path.parent(after_tmp)).ok() is .Some(apar) {
+            if !apar.is_empty() {
+                std.sys.Fs.make_dir_all(apar) catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("replay mkdir failed: $apar")
+                        return 2
+                    }
+                }
+            }
+        }
+        let after_img = image.Image { w: VP_W, h: VP_H, pixels: move after_px }
+        let after_png = image.png_encode(after_img) catch {
+            err => {
+                std.sys.Stdio.eprintln("replay encode failed: $err")
+                return 2
+            }
+        }
+        std.sys.Fs.write_atomic(after_tmp, after_png.view_of()) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("replay write failed: $after_tmp")
+                return 2
+            }
+        }
+        let rep = verify_diff_files(before_path, after_tmp, opts.out_diff_path) catch {
+            AssetError { message } => {
+                std.sys.Stdio.eprintln("replay diff failed: $message")
+                return 2
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("replay diff I/O error")
+                return 2
+            }
+        }
+        let out_json = "${std.json.encode(rep)}\n"
+        std.sys.Stdio.write_out(out_json) catch { std.sys.IoError { .. } => return 2 }
+        return 0
+    }
 
     if !opts.snap_path.is_empty() {
         if state.active_scene == .PhysicsSim {
@@ -739,7 +949,7 @@ priv fn run_app(opts: CliOptions) -> u8 needs { bgpu.Gpu, std.Log, ui.WindowHost
             }
         }
         if opts.send_feedback {
-            dispatch_feedback(opts.feedback_base_dir, sh, mut state, loaded.view_of(), vp_px.view_of())
+            let _ = dispatch_feedback(opts.feedback_base_dir, sh, mut state, loaded.view_of(), vp_px.view_of())
         }
         for _ in 0..2 {
             scene.invalidate()
@@ -793,7 +1003,7 @@ priv fn run_app(opts: CliOptions) -> u8 needs { bgpu.Gpu, std.Log, ui.WindowHost
             }
             if state.pending_send {
                 state.pending_send = false
-                dispatch_feedback(opts.feedback_base_dir, sh, mut state, loaded.view_of(), vp_px.view_of())
+                let _ = dispatch_feedback(opts.feedback_base_dir, sh, mut state, loaded.view_of(), vp_px.view_of())
             }
             scene.invalidate()
             let kind = scene.step_host_with(state, mut sh) { st, mut v => draw_blood_bay(st, mut v) }
@@ -819,6 +1029,7 @@ priv fn run_app(opts: CliOptions) -> u8 needs { bgpu.Gpu, std.Log, ui.WindowHost
     let events = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 32]
     let last_step_ns = std.perf.now_ns()
     let last_vp_px: Vec<u8> = []
+    let replay_bookmark: Option<ReplayBookmark> = .None
     while sh.is_open() {
         let now_ns = std.perf.now_ns()
 
@@ -844,6 +1055,10 @@ priv fn run_app(opts: CliOptions) -> u8 needs { bgpu.Gpu, std.Log, ui.WindowHost
         if state.pending_reload {
             state.pending_reload = false
             reload_active_asset(mut renderer, mut state, mut loaded, mut watcher)
+            if replay_bookmark is .Some(bm) {
+                run_hot_reload_replay_diff(opts.feedback_base_dir, renderer, mut sh, mut state, loaded.view_of(), sim, ref_png, bm)
+                scene.invalidate()
+            }
         }
         if state.pending_reset_sim {
             state.pending_reset_sim = false
@@ -881,7 +1096,7 @@ priv fn run_app(opts: CliOptions) -> u8 needs { bgpu.Gpu, std.Log, ui.WindowHost
         }
         if state.pending_send {
             state.pending_send = false
-            dispatch_feedback(opts.feedback_base_dir, sh, mut state, loaded.view_of(), last_vp_px.view_of())
+            replay_bookmark = dispatch_feedback(opts.feedback_base_dir, sh, mut state, loaded.view_of(), last_vp_px.view_of())
             scene.invalidate()
         }
 

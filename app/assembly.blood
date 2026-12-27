@@ -157,9 +157,11 @@ pub struct CaptureSnapRequest {
     pub backdrop: BackdropKind = .StudioCyclorama
     pub highlight_part: str = ""
     pub out_path: str = ".blood-bay/mcp-snap.png"
+    pub replay_from: str = ""
+    pub feedback_path: str = ".blood-bay/feedback.json"
 }
 
-/// Result returned by `capture_snap`.
+/// Result returned by `capture_snap` including exact reproducible replay parameters.
 @derive(std.Json)
 pub struct CaptureSnapReport {
     pub out_path: str
@@ -169,6 +171,15 @@ pub struct CaptureSnapReport {
     pub backend: str
     pub mode: str
     pub theme: str
+    pub lighting: str
+    pub yaw: f32
+    pub pitch: f32
+    pub dist: f32
+    pub target: JsonVec3
+    pub part_id: Option<str>
+    pub frame: u64
+    pub sim_seed: u64
+    pub feedback_json: str
     pub parts_count: u64
 }
 
@@ -190,6 +201,8 @@ pub struct AssemblyWorld {
     pub next_uid: u64 = 1
     pub total_frames: u64 = 0
     pub sim_time_s: f32 = 0.0
+    pub sim_seed: u64 = 1u64
+    pub snap_rev: u64 = 0
     pub gpu_warmed: bool = false
 }
 
@@ -791,22 +804,43 @@ pub fn resolve_snap_camera(spec: SnapCameraSpec, bounds: Aabb) -> OrbitCamera {
     cam
 }
 
-/// Render a clean 1280x720 4x MSAA hardware GPU verification PNG of the assembled world.
+/// Render a clean 1280x720 4x MSAA hardware GPU verification PNG of the assembled world,
+/// optionally replaying a persisted `.blood-bay/feedback.json` camera/stage recipe, and persisting
+/// exact replay metadata into `.blood-bay/feedback.json`.
 pub fn AssemblyWorld.capture_snap(
     mut aw: AssemblyWorld,
     mut renderer: StudioRenderer,
     req: CaptureSnapRequest,
 ) -> CaptureSnapReport needs { bgpu.Gpu, std.Log, std.sys.Fs } fails { AssetError, bgpu.Error, std.sys.IoError } {
-    let (draws, lines, bounds) = aw.build_draws(mut renderer, req.mode, req.highlight_part)
-    let cam = resolve_snap_camera(req.camera, bounds)
+    let mode = req.mode
+    let theme = req.theme
+    let lighting = req.lighting
+    let exposure = req.exposure
+    let backdrop = req.backdrop
+    let highlight_part = req.highlight_part.clone()
+    let cam_spec = req.camera
+
+    if !req.replay_from.trim().is_empty() {
+        let saved = load_feedback_packet(req.replay_from)?
+        mode = parse_mode_str(saved.mode)
+        theme = parse_theme_str(saved.theme)
+        lighting = parse_lighting_str(saved.lighting)
+        exposure = std.f32.clamp(saved.exposure, 0.45, 2.2)
+        backdrop = if saved.hdri_bg { .HdriDome } else { .StudioCyclorama }
+        if saved.part_id is .Some(pid) { highlight_part = pid.clone() }
+        cam_spec = SnapCameraSpec { preset: 5u8, custom_cam: saved.to_camera() }
+    }
+
+    let (draws, lines, bounds) = aw.build_draws(mut renderer, mode, highlight_part)
+    let cam = resolve_snap_camera(cam_spec, bounds)
     let render_req = RenderRequest {
         target: .Main
         camera: cam
-        mode: req.mode
-        lighting: req.lighting
-        exposure: req.exposure
-        backdrop: req.backdrop
-        stage: req.theme
+        mode
+        lighting
+        exposure
+        backdrop
+        stage: theme
         time_s: aw.sim_time_s
         scene_bounds: bounds
     }
@@ -829,14 +863,65 @@ pub fn AssemblyWorld.capture_snap(
     }
     std.sys.Fs.write_atomic(req.out_path, png.view_of())?
 
+    aw.snap_rev += 1
+    let pin = DefectPin {
+        active: !highlight_part.is_empty()
+        part_id: highlight_part.clone()
+        world_pos: cam.target
+    }
+    let replay = ReplayState {
+        theme
+        lighting
+        exposure
+        hdri_bg: backdrop == .HdriDome
+        sim_seed: aw.sim_seed
+    }
+    let fb_written = ""
+    if !req.feedback_path.trim().is_empty() {
+        let pkt = make_feedback_packet(
+            aw.snap_rev,
+            "mcp_assembly.bbox3d",
+            .Sim,
+            "mcp-live-seed-${aw.sim_seed}",
+            aw.snap_rev,
+            aw.total_frames,
+            aw.sim_time_s,
+            true,
+            mode,
+            cam,
+            pin,
+            .Physics,
+            "MCP capture_snap reproducible view checkpoint",
+            req.out_path,
+            replay,
+        )
+        if (try std.path.parent(req.feedback_path)).ok() is .Some(fpar) {
+            if !fpar.is_empty() { std.sys.Fs.make_dir_all(fpar)? }
+        }
+        let raw_json = std.json.encode(pkt)
+        let pretty = std.json.format_pretty(raw_json) catch { std.json.Bad { .. } => raw_json }
+        std.sys.Fs.write_atomic(req.feedback_path, pretty)?
+        fb_written = req.feedback_path.clone()
+    }
+
+    let part_opt: Option<str> = if highlight_part.is_empty() { .None } else { .Some(highlight_part.clone()) }
     CaptureSnapReport {
         out_path: req.out_path.clone()
         width: 1280u32
         height: 720u32
         render_ms: round4(render_ms)
         backend: renderer.backend_label.clone()
-        mode: req.mode.slug()
-        theme: req.theme.label()
+        mode: mode.slug()
+        theme: theme.label()
+        lighting: lighting.slug()
+        yaw: round4(cam.azimuth * RAD_TO_DEG)
+        pitch: round4(cam.elevation * RAD_TO_DEG)
+        dist: round4(cam.distance)
+        target: make_json_vec3(cam.target)
+        part_id: part_opt
+        frame: aw.total_frames
+        sim_seed: aw.sim_seed
+        feedback_json: fb_written
         parts_count: aw.parts.len()
     }
 }

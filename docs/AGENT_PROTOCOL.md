@@ -1,4 +1,4 @@
-# Blood Bay Agent Feedback & MCP Protocol (`v0.2`)
+# Blood Bay Agent Feedback, Visual Diff & MCP Protocol (`v0.3`)
 
 Blood Bay closes both the **visual human-in-the-loop review cycle** (`blood-bay/feedback/v1`) and the **mid-turn autonomous physics-verification loop** (`blood-bay --mcp`, MCP `2024-11-05` JSON-RPC 2.0 stdio) for **Claude Code**, **Cursor**, **Codex**, **Antigravity**, and custom scripts.
 
@@ -30,16 +30,24 @@ Blood Bay closes both the **visual human-in-the-loop review cycle** (`blood-bay/
   "frame": 48,
   "time_s": 0.8,
   "sim_active": false,
+  "sim_seed": 1,
   "mode": "pbr",
+  "theme": "alabaster",
+  "lighting": "octabox",
+  "exposure": 1.15,
+  "hdri_bg": false,
   "category": "Normals",
   "part_id": "SynthChassis",
   "note": "[SynthChassis] Refine bevel and shading",
   "camera_pose": {
-    "eye": { "x": 2.41, "y": 2.25, "z": 3.12 },
-    "target": { "x": 0.0, "y": 1.25, "z": 0.0 },
-    "azimuth_deg": 37.8,
-    "elevation_deg": 15.0,
-    "distance": 3.85,
+    "eye": { "x": 1.143, "y": 2.328, "z": 3.367 },
+    "target": { "x": -0.28, "y": 0.14, "z": 0.18 },
+    "yaw": 24.064,
+    "pitch": 32.086,
+    "dist": 4.12,
+    "azimuth_deg": 24.064,
+    "elevation_deg": 32.086,
+    "distance": 4.12,
     "fov_deg": 38.0
   },
   "pin": {
@@ -98,7 +106,8 @@ The server speaks standard **JSON-RPC 2.0 over stdio** (automatically detecting 
 | `update_part` | `id`, plus any subset of `pos`, `rot`, `scale`, `material`, `mass`, `static` | Mutates an existing named part live, rebuilds its `bbox3d` body, resets displacement baseline, and wakes neighboring bodies. |
 | `remove_part` | `id` | Destroys the named `bbox3d` body, removes the part, and wakes remaining dynamic bodies. |
 | `step_physics` | `frames?: 180`, `dt?: 0.0166667` | Advances deterministic `bbox3d` physics `N` frames (4 substeps/frame) and returns aggregate + per-body telemetry: `{ id, pos, rot, lin_vel, max_displacement, settled, fell_below_floor, contacts_count, overlapping_pairs }`. |
-| `capture_snap` | `out_path`, `camera?: "hero" \| "front" \| "side" \| "top" \| "iso" \| { eye \| azimuth_deg, elevation_deg, distance, target }`, `mode?`, `theme?: "alabaster" \| "obsidian"`, `lighting?`, `exposure?`, `highlight_part?` | Renders a 1280×720 4× MSAA Vulkan/D3D12 PNG (zero EXIF/text chunks) with optional Blood Red selection highlight and returns `{ out_path, width, height, render_ms, backend, parts_count }`. |
+| `capture_snap` | `out_path`, `camera?: "hero" \| "front" \| "side" \| "top" \| "iso" \| { eye \| yaw, pitch, dist, target }`, `mode?`, `theme?: "alabaster" \| "obsidian"`, `lighting?`, `exposure?`, `highlight_part?`, `replay_from?`, `feedback_path?` | Renders a 1280×720 4× MSAA Vulkan/D3D12 PNG (zero EXIF/text chunks), optionally replaying a saved `.blood-bay/feedback.json` camera/stage recipe, persists reproducible replay state to `.blood-bay/feedback.json`, and returns path, GPU frame time, and exact replay coordinates. |
+| `verify_diff` | `before_png`, `after_png`, `out_diff_png?`, `threshold?: 10` | Runs a pure-Blood pixel/region diff with 3×3 speckle suppression, writes a Blood Red (`#dc1f3a`) contour + bounding-box diff overlay PNG, and returns `{ changed_pct, max_delta, changed_bbox_px, target_moved, background_quiet }`. |
 | `export_glb` | `out_path` | Exports all currently assembled parts at their live post-physics poses and PBR materials into a standalone binary glTF 2.0 `.glb` file for Blender, Unreal Engine, or Blood Engine. |
 
 ### Mid-Turn Verification Pattern
@@ -106,5 +115,6 @@ The server speaks standard **JSON-RPC 2.0 over stdio** (automatically detecting 
 1. `world_reset({ "preset": "studio_floor" })`
 2. Assemble structural parts via `spawn_part` / `spawn_glb`.
 3. Run `step_physics({ "frames": 180 })` — check `all_settled`, `any_fell_below_floor`, `max_displacement`, and `overlapping_pairs`.
-4. If unstable, call `capture_snap` to inspect the failure, patch supports with `spawn_part` / `update_part`, and re-run `step_physics({ "frames": 180 })`.
-5. Once `all_settled == true` and `max_displacement < 0.01`, call `export_glb` to emit the verified `.glb` asset.
+4. If unstable, call `capture_snap` (persisting `.blood-bay/feedback.json`), patch supports with `spawn_part` / `update_part`, and re-run `step_physics({ "frames": 180 })`.
+5. Replay the exact pinned view via `capture_snap({ "replay_from": ".blood-bay/feedback.json", ... })` and run `verify_diff` to confirm `target_moved: true`, tight `changed_bbox_px`, and `background_quiet: true`.
+6. Once verified (`all_settled == true`, `max_displacement < 0.01`), call `export_glb` to emit the verified `.glb` asset.

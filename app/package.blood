@@ -1,7 +1,7 @@
 /// Blood Bay: native GPU-accelerated 3D model, animation, and simulation agent review bay.
 Package {
     name: "blood_bay"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "blood_bay.main"
     src: "."
     deps: [

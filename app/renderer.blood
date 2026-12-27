@@ -50,6 +50,16 @@ pub fn StudioLighting.shader_id(l: StudioLighting) -> f32 {
     }
 }
 
+pub fn StudioLighting.slug(l: StudioLighting) -> str {
+    match l {
+        .SoftOctabox => "octabox"
+        .PhotographyStudio => "photo"
+        .ContrastingLights => "contrast"
+        .BroadFill => "fill"
+        .NoirRim => "noir"
+    }
+}
+
 /// One uploaded GPU mesh buffer pair.
 @derive(Copy)
 pub struct GpuMeshHandle {
@@ -442,6 +452,13 @@ pub fn StageTheme.label(t: StageTheme) -> str {
     match t {
         .Alabaster => "Alabaster"
         .Obsidian => "Obsidian"
+    }
+}
+
+pub fn StageTheme.slug(t: StageTheme) -> str {
+    match t {
+        .Alabaster => "alabaster"
+        .Obsidian => "obsidian"
     }
 }
 

@@ -257,9 +257,21 @@ priv fn parse_camera_spec(args: std.json.Value) -> SnapCameraSpec {
             cam.elevation = std.f32.clamp(std.f32.asin(std.f32.clamp(d.y / dist, -0.98, 0.98)), 0.06, 1.48)
             cam.azimuth = std.f32.atan2(d.x, d.z)
         } else {
-            if cv.get_view("azimuth_deg") is .Some(v) { cam.azimuth = json_f32(v, 28.0) * DEG_TO_RAD }
-            if cv.get_view("elevation_deg") is .Some(v) { cam.elevation = std.f32.clamp(json_f32(v, 20.0) * DEG_TO_RAD, 0.06, 1.48) }
-            if cv.get_view("distance") is .Some(v) { cam.distance = std.f32.clamp(json_f32(v, 5.5), 0.8, 45.0) }
+            if cv.get_view("yaw") is .Some(v) {
+                cam.azimuth = json_f32(v, 28.0) * DEG_TO_RAD
+            } else if cv.get_view("azimuth_deg") is .Some(v) {
+                cam.azimuth = json_f32(v, 28.0) * DEG_TO_RAD
+            }
+            if cv.get_view("pitch") is .Some(v) {
+                cam.elevation = std.f32.clamp(json_f32(v, 20.0) * DEG_TO_RAD, 0.06, 1.48)
+            } else if cv.get_view("elevation_deg") is .Some(v) {
+                cam.elevation = std.f32.clamp(json_f32(v, 20.0) * DEG_TO_RAD, 0.06, 1.48)
+            }
+            if cv.get_view("dist") is .Some(v) {
+                cam.distance = std.f32.clamp(json_f32(v, 5.5), 0.8, 45.0)
+            } else if cv.get_view("distance") is .Some(v) {
+                cam.distance = std.f32.clamp(json_f32(v, 5.5), 0.8, 45.0)
+            }
         }
         if cv.get_view("fov_deg") is .Some(v) { cam.fov_deg = std.f32.clamp(json_f32(v, 38.0), 18.0, 75.0) }
         return SnapCameraSpec { preset: 5u8, custom_cam: cam }
@@ -402,11 +414,20 @@ priv fn build_tools_list_response(id_val: RpcId) -> str {
             write_tool_schema(
                 mut w,
                 "capture_snap",
-                "Render a clean 1280x720 4x MSAA hardware GPU PNG of the assembled scene and return path + GPU frame time.",
+                "Render a clean 1280x720 4x MSAA hardware GPU PNG of the assembled scene, persist reproducible replay state to .blood-bay/feedback.json, and return path + GPU frame time.",
                 """
-                {"camera":{"description":"Preset (hero, front, side, top, iso) or {eye,target,azimuth_deg,elevation_deg,distance}"},"mode":{"type":"string","enum":["pbr","wireframe","normals","bounds"]},"theme":{"type":"string","enum":["alabaster","obsidian"]},"lighting":{"type":"string","enum":["octabox","photo","contrast","fill","noir"]},"exposure":{"type":"number"},"highlight_part":{"type":"string"},"out_path":{"type":"string"}}
+                {"camera":{"description":"Preset (hero, front, side, top, iso) or {eye,target,yaw,pitch,dist,azimuth_deg,elevation_deg,distance}"},"mode":{"type":"string","enum":["pbr","wireframe","normals","bounds"]},"theme":{"type":"string","enum":["alabaster","obsidian"]},"lighting":{"type":"string","enum":["octabox","photo","contrast","fill","noir"]},"exposure":{"type":"number"},"highlight_part":{"type":"string"},"replay_from":{"type":"string","description":"Optional path to .blood-bay/feedback.json whose exact camera/theme/lighting/part_id will be replayed"},"feedback_path":{"type":"string","description":"Path to persist reproducible replay packet (default: .blood-bay/feedback.json; pass empty string to skip)"},"out_path":{"type":"string"}}
                 """,
                 ["out_path"],
+            )
+            write_tool_schema(
+                mut w,
+                "verify_diff",
+                "Run a pure-Blood pixel/region diff between before_png and after_png, returning {changed_pct, max_delta, changed_bbox_px, target_moved, background_quiet} and writing a Blood Red highlight diff overlay PNG.",
+                """
+                {"before_png":{"type":"string"},"after_png":{"type":"string"},"out_diff_png":{"type":"string","description":"Output path for crimson diff overlay PNG (default: .blood-bay/diff-overlay.png)"},"threshold":{"type":"integer","description":"Per-channel RGB delta threshold 1..128 (default: 10)"}}
+                """,
+                ["before_png", "after_png"],
             )
             write_tool_schema(
                 mut w,
@@ -526,6 +547,19 @@ priv fn execute_cpu_tool(
         return (std.json.encode(report), false)
     }
 
+    if tool_name == "verify_diff" {
+        let before_p = if args.get_view("before_png") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let after_p = if args.get_view("after_png") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let out_p = if args.get_view("out_diff_png") is .Some(v) { v.as_str() ?? ".blood-bay/diff-overlay.png" } else { ".blood-bay/diff-overlay.png" }
+        let th_u64 = if args.get_view("threshold") is .Some(v) { v.as_u64() ?? 10u64 } else { 10u64 }
+        let opts = VisualDiffOptions { pixel_threshold: std.num.clamp(th_u64, 1u64, 128u64).to_u8() }
+        let report = verify_diff_files(before_p, after_p, out_p, opts) catch {
+            AssetError { message } => return ("{\"error\":\"$message\"}", true)
+            std.sys.IoError { .. } => return ("{\"error\":\"I/O error running verify_diff\"}", true)
+        }
+        return (std.json.encode(report), false)
+    }
+
     ("{\"error\":\"unknown tool: $tool_name\"}", true)
 }
 
@@ -537,6 +571,8 @@ priv fn parse_snap_request(args: std.json.Value) -> CaptureSnapRequest {
     let hdri = if args.get_view("hdri_bg") is .Some(v) { v.as_bool() ?? false } else { false }
     let hi = if args.get_view("highlight_part") is .Some(v) { v.as_str() ?? "" } else { "" }
     let out_p = if args.get_view("out_path") is .Some(v) { v.as_str() ?? ".blood-bay/mcp-snap.png" } else { ".blood-bay/mcp-snap.png" }
+    let rep_from = if args.get_view("replay_from") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let fb_p = if args.get_view("feedback_path") is .Some(v) { v.as_str() ?? ".blood-bay/feedback.json" } else { ".blood-bay/feedback.json" }
     CaptureSnapRequest {
         camera: parse_camera_spec(args)
         mode: parse_mode_str(mode_s)
@@ -546,6 +582,8 @@ priv fn parse_snap_request(args: std.json.Value) -> CaptureSnapRequest {
         backdrop: if hdri { .HdriDome } else { .StudioCyclorama }
         highlight_part: hi
         out_path: out_p
+        replay_from: rep_from
+        feedback_path: fb_p
     }
 }
 
@@ -562,7 +600,7 @@ priv fn handle_protocol_method(method: str, id_val: RpcId) -> Option<str> {
             }
             w.field_object("serverInfo") { mut w =>
                 w.field_str("name", "blood-bay")
-                w.field_str("version", "0.2.0")
+                w.field_str("version", "0.3.0")
             }
         }
         w.end_object()

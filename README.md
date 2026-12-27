@@ -14,7 +14,8 @@ Drop a folder of `.glb` / `.obj` assets or inspect live `bbox3d` physics simulat
 
 ## Highlights
 
-- **Embedded MCP Physics & Part-Assembly Server (`blood-bay --mcp`, v0.2):** Built-in JSON-RPC 2.0 / MCP (`2024-11-05`) stdio server so Claude Code, Cursor, Codex, and Antigravity can build scenes part-by-part (`world_reset`, `spawn_part`, `spawn_glb`, `update_part`, `remove_part`), run deterministic 180-frame `bbox3d` physics checks mid-turn in **< 4 ms** (`step_physics`), capture 1280×720 4× MSAA Vulkan verification PNGs in **~3 ms** (`capture_snap`), and export clean binary `.glb` assets (`export_glb`).
+- **Reproducible View Replay + Pure-Blood Visual Diff (`v0.3`):** Every defect pin and MCP `capture_snap` persists exact replay metadata (`yaw`, `pitch`, `dist`, `target`, `part_id`, `frame`, `theme`, `lighting`, `sim_seed`) in `.blood-bay/feedback.json`. On hot-reload (or via MCP `verify_diff` / CLI `--verify-replay`), Blood Bay replays the exact pinned view, computes `{ changed_pct, max_delta, changed_bbox_px, target_moved, background_quiet }` in pure Blood, and emits a Blood Red (`#dc1f3a`) contour + bounding-box diff overlay PNG confirming only the defect moved while the background stayed quiet.
+- **Embedded MCP Physics & Part-Assembly Server (`blood-bay --mcp`, v0.2–v0.3):** Built-in JSON-RPC 2.0 / MCP (`2024-11-05`) stdio server so Claude Code, Cursor, Codex, and Antigravity can build scenes part-by-part (`world_reset`, `spawn_part`, `spawn_glb`, `update_part`, `remove_part`), run deterministic 180-frame `bbox3d` physics checks mid-turn in **< 4 ms** (`step_physics`), capture 1280×720 4× MSAA Vulkan verification PNGs in **~3 ms** (`capture_snap`), run pure-Blood visual diffs (`verify_diff`), and export clean binary `.glb` assets (`export_glb`).
 - **Interactive Part Picking & Highlight (`part_id`):** Click any named submesh or physics body directly in the 3D viewport to highlight its Blood Red (`#dc1f3a`) selection AABB, display its `part_id` in the inspector rail, and pre-fill the defect target into `.blood-bay/feedback.json`.
 - **Authentic Blood-Style UI (`Alabaster Studio` & `Obsidian Metal`):** Signature Blood Red (`#dc1f3a`) accents, razor-sharp `1px` architectural hairlines, floating capsule controls, and one-click Light / Dark theme switching (`D` or `--theme alabaster|obsidian`) that synchronizes both the native UI shell and the 3D GPU cyclorama stage.
 - **Hardware GPU 3D Viewport (`bgpu`):** Direct3D 12, Vulkan, and Metal via 4× MSAA offscreen rendering, 2048×2048 3×3 PCF soft shadows, Cook-Torrance GGX PBR + RGB emissive glow, anti-aliased `fwidth()` metric ground grid, barycentric **Wireframe**, **World Normals**, and **Bounds** modes.
@@ -63,6 +64,15 @@ Run `blood-bay --mcp` to expose a live native `bbox3d` + `bgpu` verification ser
 
 <p align="center">
   <img src="media/hero_part_pick.png" alt="Interactive viewport named part picking with Blood Red selection AABB and part_id feedback packet" width="100%">
+</p>
+
+## Reproducible View Replay & Pure-Blood Visual Diff (`v0.3`)
+
+Every defect pin or MCP `capture_snap` persists exact camera & stage replay fields (`yaw`, `pitch`, `dist`, `target`, `part_id`, `frame`, `theme`, `lighting`, `sim_seed`) in `.blood-bay/feedback.json`. After an agent edits an asset or repairs a part, Blood Bay replays the exact view (automatically on hot-reload, via `verify_diff`, or via `--verify-replay`) and computes a pure-Blood pixel/contour diff overlay confirming that only the targeted defect changed while the surrounding frame stayed quiet:
+
+<p align="center">
+  <img src="media/mcp_visual_diff.png" alt="Pure-Blood visual diff highlighting only the added central Blood Red pier while surrounding bridge and studio stay quiet" width="49%">
+  <img src="media/mcp_collapse_diff.png" alt="Pure-Blood visual diff comparing collapsed vs repaired bridge poses" width="49%">
 </p>
 
 ## Verified Stack (`Blood v0.0.24`, MIT / Apache-2.0)
@@ -124,6 +134,9 @@ blood build blood_bay.main -o out\blood-bay.exe
 ```sh
 # Run embedded MCP JSON-RPC 2.0 stdio server for Claude Code / Cursor / Codex / Antigravity
 ./out/blood-bay --mcp
+
+# Headlessly replay exact camera/stage from a saved feedback packet and emit a pure-Blood visual diff
+./out/blood-bay --verify-replay .blood-bay/feedback.json --out-diff out/replay-diff.png
 
 # Launch interactive review bay watching the bundled CC0 studio demo assets
 ./out/blood-bay --dir examples/studio_assets

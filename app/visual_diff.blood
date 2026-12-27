@@ -1,0 +1,345 @@
+/// Pure-Blood pixel & region visual diff engine for Blood Bay v0.3 reproducible view replay.
+/// Compares two rendered frames (or PNG files), computes exact change metrics and tight pixel
+/// bounding box, verifies whether only the targeted defect moved while background stayed quiet,
+/// and renders a crisp Blood Red (`#dc1f3a`) contour + bounding-box diff overlay PNG.
+namespace blood_bay
+
+/// Tight pixel-space bounding box of changed pixels (`x, y, w, h`).
+@derive(Copy, Eq, std.Json)
+pub struct DiffBboxPx {
+    pub x: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+}
+
+/// Configuration knobs for pure-Blood visual diff computation.
+@derive(Copy)
+pub struct VisualDiffOptions {
+    pub pixel_threshold: u8 = 10u8
+    pub target_min_pct: f32 = 0.02
+}
+
+/// Structured visual diff verification report returned by `verify_diff` and auto-reload replay.
+@derive(std.Json)
+pub struct VisualDiffReport {
+    pub before_png: str
+    pub after_png: str
+    pub out_diff_png: str
+    pub width: u32
+    pub height: u32
+    pub total_pixels: u64
+    pub changed_pixels: u64
+    pub changed_pct: f32
+    pub max_delta: u32
+    pub changed_bbox_px: Option<DiffBboxPx>
+    pub target_moved: bool
+    pub background_quiet: bool
+}
+
+priv fn u8_abs_diff(a: u8, b: u8) -> u32 {
+    if a >= b { (a - b).to_u32() } else { (b - a).to_u32() }
+}
+
+priv fn round4_diff(v: f32) -> f32 {
+    std.f32.round(v * 10000.0) / 10000.0
+}
+
+priv fn set_rgba(mut out: [u8], w: u32, h: u32, x: u32, y: u32, r: u8, g: u8, b: u8) {
+    if x >= w || y >= h { return }
+    let idx = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+    out[idx] = r
+    out[idx + 1] = g
+    out[idx + 2] = b
+    out[idx + 3] = 255u8
+}
+
+priv fn draw_bbox_reticle(mut out: [u8], w: u32, h: u32, bb: DiffBboxPx) {
+    let x0 = if bb.x >= 2 { bb.x - 2 } else { 0u32 }
+    let y0 = if bb.y >= 2 { bb.y - 2 } else { 0u32 }
+    let x1 = std.num.min(bb.x + bb.w + 1, w - 1)
+    let y1 = std.num.min(bb.y + bb.h + 1, h - 1)
+
+    // 2px signature Blood Red (#dc1f3a -> 220, 31, 58) frame around changed region
+    let x = x0
+    while x <= x1 {
+        set_rgba(mut out, w, h, x, y0, 220u8, 31u8, 58u8)
+        set_rgba(mut out, w, h, x, y1, 220u8, 31u8, 58u8)
+        if y0 + 1 <= y1 { set_rgba(mut out, w, h, x, y0 + 1, 220u8, 31u8, 58u8) }
+        if y1 > 0 && y1 - 1 >= y0 { set_rgba(mut out, w, h, x, y1 - 1, 220u8, 31u8, 58u8) }
+        x += 1
+    }
+    let y = y0
+    while y <= y1 {
+        set_rgba(mut out, w, h, x0, y, 220u8, 31u8, 58u8)
+        set_rgba(mut out, w, h, x1, y, 220u8, 31u8, 58u8)
+        if x0 + 1 <= x1 { set_rgba(mut out, w, h, x0 + 1, y, 220u8, 31u8, 58u8) }
+        if x1 > 0 && x1 - 1 >= x0 { set_rgba(mut out, w, h, x1 - 1, y, 220u8, 31u8, 58u8) }
+        y += 1
+    }
+
+    // Crisp bright-white inner corner registration ticks (10px)
+    let tick = std.num.min(10u32, std.num.min(bb.w / 2, bb.h / 2))
+    let t: u32 = 0
+    while t < tick {
+        set_rgba(mut out, w, h, x0 + t, y0, 255u8, 240u8, 244u8)
+        set_rgba(mut out, w, h, x0, y0 + t, 255u8, 240u8, 244u8)
+        set_rgba(mut out, w, h, x1 - t, y0, 255u8, 240u8, 244u8)
+        set_rgba(mut out, w, h, x1, y0 + t, 255u8, 240u8, 244u8)
+        set_rgba(mut out, w, h, x0 + t, y1, 255u8, 240u8, 244u8)
+        set_rgba(mut out, w, h, x0, y1 - t, 255u8, 240u8, 244u8)
+        set_rgba(mut out, w, h, x1 - t, y1, 255u8, 240u8, 244u8)
+        set_rgba(mut out, w, h, x1, y1 - t, 255u8, 240u8, 244u8)
+        t += 1
+    }
+}
+
+/// Compute pure-Blood pixel/region diff between two RGBA8 buffers of identical `(width, height)`,
+/// returning `(VisualDiffReport, overlay_rgba_pixels)`.
+pub fn compute_visual_diff_rgba(
+    before_rgba: [u8],
+    after_rgba: [u8],
+    width: u32,
+    height: u32,
+    before_label: str,
+    after_label: str,
+    out_label: str,
+    opts: VisualDiffOptions = VisualDiffOptions {},
+) -> (VisualDiffReport, Vec<u8>) fails { AssetError } {
+    if width == 0 || height == 0 {
+        fail AssetError { message: "visual diff requires non-zero image dimensions" }
+    }
+    let total_px = width.to_u64() * height.to_u64()
+    let expected_bytes = total_px * 4
+    if before_rgba.len() != expected_bytes || after_rgba.len() != expected_bytes {
+        fail AssetError { message: "image buffer size mismatch for ${width}x${height} visual diff" }
+    }
+
+    let thresh = opts.pixel_threshold.to_u32()
+    let mask = Vec.filled<u8>(total_px, 0u8)
+    let deltas = Vec.filled<u8>(total_px, 0u8)
+
+    let changed_px: u64 = 0
+    let max_delta: u32 = 0
+    let min_x: u32 = width
+    let min_y: u32 = height
+    let max_x: u32 = 0
+    let max_y: u32 = 0
+    let border_total: u64 = 0
+    let border_changed: u64 = 0
+    let margin: u32 = std.num.min(4u32, std.num.min(width / 8, height / 8))
+
+    for y in 0u32..height {
+        let row_off = y.to_u64() * width.to_u64()
+        let y_border = y < margin || y + margin >= height
+        for x in 0u32..width {
+            let pidx = row_off + x.to_u64()
+            let bidx = pidx * 4
+            let dr = u8_abs_diff(before_rgba[bidx], after_rgba[bidx])
+            let dg = u8_abs_diff(before_rgba[bidx + 1], after_rgba[bidx + 1])
+            let db = u8_abs_diff(before_rgba[bidx + 2], after_rgba[bidx + 2])
+            let d = std.num.max(dr, std.num.max(dg, db))
+            if d > max_delta { max_delta = d }
+            deltas[pidx] = std.num.min(d, 255u32).to_u8()
+
+            let is_border = y_border || x < margin || x + margin >= width
+            if is_border { border_total += 1 }
+            if d > thresh {
+                mask[pidx] = 1u8
+                changed_px += 1
+                if is_border { border_changed += 1 }
+            }
+        }
+    }
+
+    // 3x3 morphological speckle filter: require >= 2 changed 8-neighbors to suppress isolated 1px MSAA edge jitter
+    let clean_mask = Vec.filled<u8>(total_px, 0u8)
+    let clean_px: u64 = 0
+    let w64 = width.to_u64()
+    if changed_px > 0 {
+        for y in 0u32..height {
+            let row_off = y.to_u64() * w64
+            for x in 0u32..width {
+                let pidx = row_off + x.to_u64()
+                if mask[pidx] == 0u8 { continue }
+                let nbrs: u32 = 0
+                let y0 = if y > 0 { y - 1 } else { 0u32 }
+                let y1 = std.num.min(y + 1, height - 1)
+                let x0 = if x > 0 { x - 1 } else { 0u32 }
+                let x1 = std.num.min(x + 1, width - 1)
+                let ny = y0
+                while ny <= y1 {
+                    let nrow = ny.to_u64() * w64
+                    let nx = x0
+                    while nx <= x1 {
+                        if !(nx == x && ny == y) && mask[nrow + nx.to_u64()] != 0u8 {
+                            nbrs += 1
+                        }
+                        nx += 1
+                    }
+                    ny += 1
+                }
+                if nbrs >= 2u32 {
+                    clean_mask[pidx] = 1u8
+                    clean_px += 1
+                    if x < min_x { min_x = x }
+                    if y < min_y { min_y = y }
+                    if x > max_x { max_x = x }
+                    if y > max_y { max_y = y }
+                }
+            }
+        }
+        // Fallback for sub-2px deliberate synthetic edits so bbox is never lost when changed_px > 0
+        if clean_px == 0 {
+            for y in 0u32..height {
+                let row_off = y.to_u64() * w64
+                for x in 0u32..width {
+                    let pidx = row_off + x.to_u64()
+                    if mask[pidx] != 0u8 {
+                        clean_mask[pidx] = 1u8
+                        clean_px += 1
+                        if x < min_x { min_x = x }
+                        if y < min_y { min_y = y }
+                        if x > max_x { max_x = x }
+                        if y > max_y { max_y = y }
+                    }
+                }
+            }
+        }
+    }
+
+    // Build crisp visual diff overlay: desaturated context + Blood Red heat tint + bright contour + 2px bbox
+    let overlay = Vec.filled<u8>(expected_bytes, 255u8)
+    for y in 0u32..height {
+        let row_off = y.to_u64() * w64
+        for x in 0u32..width {
+            let pidx = row_off + x.to_u64()
+            let bidx = pidx * 4
+            let ar = after_rgba[bidx].to_f32()
+            let ag = after_rgba[bidx + 1].to_f32()
+            let ab = after_rgba[bidx + 2].to_f32()
+            let lum = 0.299 * ar + 0.587 * ag + 0.114 * ab
+
+            if clean_mask[pidx] == 0u8 {
+                // Soft architectural ghost context so changed regions pop unambiguously
+                let ghost = lum * 0.72 + 26.0
+                let cr = std.f32.clamp(ghost * 0.96, 0.0, 255.0).to_u8()
+                let cg = std.f32.clamp(ghost * 0.98, 0.0, 255.0).to_u8()
+                let cb = std.f32.clamp(ghost * 1.02, 0.0, 255.0).to_u8()
+                overlay[bidx] = cr
+                overlay[bidx + 1] = cg
+                overlay[bidx + 2] = cb
+            } else {
+                // Check 4-connected contour perimeter
+                let edge = false
+                if x > 0 && clean_mask[pidx - 1] == 0u8 { edge = true }
+                if x + 1 < width && clean_mask[pidx + 1] == 0u8 { edge = true }
+                if y > 0 && clean_mask[pidx - w64] == 0u8 { edge = true }
+                if y + 1 < height && clean_mask[pidx + w64] == 0u8 { edge = true }
+
+                if edge {
+                    // Razor-sharp Blood Red silhouette contour
+                    overlay[bidx] = 245u8
+                    overlay[bidx + 1] = 24u8
+                    overlay[bidx + 2] = 56u8
+                } else {
+                    // Vivid Blood Red (#dc1f3a) weighted heat blend over live after-frame
+                    let strength = std.f32.clamp(0.42 + (deltas[pidx].to_f32() / 255.0) * 0.48, 0.42, 0.88)
+                    let inv = 1.0 - strength
+                    overlay[bidx] = std.f32.clamp(ar * inv + 220.0 * strength, 0.0, 255.0).to_u8()
+                    overlay[bidx + 1] = std.f32.clamp(ag * inv + 31.0 * strength, 0.0, 255.0).to_u8()
+                    overlay[bidx + 2] = std.f32.clamp(ab * inv + 58.0 * strength, 0.0, 255.0).to_u8()
+                }
+            }
+        }
+    }
+
+    let bbox_opt: Option<DiffBboxPx> = if clean_px > 0 {
+        let bb = DiffBboxPx {
+            x: min_x
+            y: min_y
+            w: max_x - min_x + 1
+            h: max_y - min_y + 1
+        }
+        draw_bbox_reticle(mut overlay.items.slice_mut(0, expected_bytes), width, height, bb)
+        .Some(bb)
+    } else {
+        .None
+    }
+
+    let changed_pct = (clean_px.to_f64() * 100.0 / total_px.to_f64()).to_f32()
+    let border_pct = if border_total > 0 {
+        (border_changed.to_f64() * 100.0 / border_total.to_f64()).to_f32()
+    } else {
+        0.0
+    }
+    let target_moved = clean_px > 0 && changed_pct >= opts.target_min_pct
+    let background_quiet = if clean_px == 0 {
+        true
+    } else {
+        border_pct < 1.5 && changed_pct < 55.0
+    }
+
+    let report = VisualDiffReport {
+        before_png: before_label.clone()
+        after_png: after_label.clone()
+        out_diff_png: out_label.clone()
+        width
+        height
+        total_pixels: total_px
+        changed_pixels: clean_px
+        changed_pct: round4_diff(changed_pct)
+        max_delta
+        changed_bbox_px: bbox_opt
+        target_moved
+        background_quiet
+    }
+    (move report, move overlay)
+}
+
+/// Decode two PNG files, run pure-Blood visual diff, write the crimson diff overlay PNG to
+/// `out_diff_png`, and return the structured `VisualDiffReport`.
+pub fn verify_diff_files(
+    before_png: str,
+    after_png: str,
+    out_diff_png: str,
+    opts: VisualDiffOptions = VisualDiffOptions {},
+) -> VisualDiffReport needs { std.sys.Fs } fails { AssetError, std.sys.IoError } {
+    let raw_before = std.sys.Fs.read(before_png)?
+    let raw_after = std.sys.Fs.read(after_png)?
+    let img_before = image.decode(raw_before.view_of(), image.Caps {}) catch {
+        err => fail AssetError { message: "failed to decode before PNG '$before_png': $err" }
+    }
+    let img_after = image.decode(raw_after.view_of(), image.Caps {}) catch {
+        err => fail AssetError { message: "failed to decode after PNG '$after_png': $err" }
+    }
+    if img_before.w != img_after.w || img_before.h != img_after.h {
+        fail AssetError {
+            message: "PNG dimension mismatch: ${img_before.w}x${img_before.h} vs ${img_after.w}x${img_after.h}"
+        }
+    }
+
+    let (report, overlay_px) = compute_visual_diff_rgba(
+        img_before.pixels.view_of(),
+        img_after.pixels.view_of(),
+        img_before.w,
+        img_before.h,
+        before_png,
+        after_png,
+        out_diff_png,
+        opts,
+    )?
+
+    if !out_diff_png.trim().is_empty() {
+        if (try std.path.parent(out_diff_png)).ok() is .Some(par) {
+            if !par.is_empty() { std.sys.Fs.make_dir_all(par)? }
+        }
+        let diff_img = image.Image { w: img_before.w, h: img_before.h, pixels: move overlay_px }
+        let encoded = image.png_encode(diff_img) catch {
+            err => fail AssetError { message: "failed to encode diff PNG '$out_diff_png': $err" }
+        }
+        std.sys.Fs.write_atomic(out_diff_png, encoded.view_of())?
+    }
+
+    report
+}

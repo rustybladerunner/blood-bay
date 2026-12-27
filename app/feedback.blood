@@ -66,15 +66,28 @@ pub struct JsonVec3 {
     pub z: f32
 }
 
-/// JSON-serializable camera pose included in every agent feedback packet.
+/// JSON-serializable camera pose included in every agent feedback packet (with exact replay fields).
 @derive(Copy, std.Json)
 pub struct CameraPosePacket {
     pub eye: JsonVec3
     pub target: JsonVec3
+    pub yaw: f32
+    pub pitch: f32
+    pub dist: f32
     pub azimuth_deg: f32
     pub elevation_deg: f32
     pub distance: f32
     pub fov_deg: f32
+}
+
+/// Capturable stage & simulation state persisted for deterministic view replay on hot-reload.
+@derive(Copy)
+pub struct ReplayState {
+    pub theme: StageTheme = .Obsidian
+    pub lighting: StudioLighting = .SoftOctabox
+    pub exposure: f32 = 1.15
+    pub hdri_bg: bool = false
+    pub sim_seed: u64 = 1u64
 }
 
 /// JSON-serializable pinned 3D defect point.
@@ -98,7 +111,12 @@ pub struct FeedbackPacket {
     pub frame: u64
     pub time_s: f32
     pub sim_active: bool
+    pub sim_seed: u64
     pub mode: str
+    pub theme: str
+    pub lighting: str
+    pub exposure: f32
+    pub hdri_bg: bool
     pub category: str
     pub part_id: Option<str>
     pub note: str
@@ -106,6 +124,28 @@ pub struct FeedbackPacket {
     pub pin: Option<PinPacket>
     pub snapshot_png: str
     pub agent_prompt: str
+}
+
+/// Reconstruct an exact `OrbitCamera` from a persisted `FeedbackPacket` for deterministic view replay.
+pub fn FeedbackPacket.to_camera(p: FeedbackPacket) -> OrbitCamera {
+    OrbitCamera {
+        target: vec3(p.camera_pose.target.x, p.camera_pose.target.y, p.camera_pose.target.z)
+        azimuth: p.camera_pose.yaw * DEG_TO_RAD
+        elevation: std.f32.clamp(p.camera_pose.pitch * DEG_TO_RAD, 0.06, 1.48)
+        distance: std.f32.clamp(p.camera_pose.dist, 0.8, 45.0)
+        fov_deg: std.f32.clamp(p.camera_pose.fov_deg, 18.0, 75.0)
+    }
+}
+
+/// Load a persisted `.blood-bay/feedback.json` packet from disk for reproducible view replay.
+pub fn load_feedback_packet(path: str) -> FeedbackPacket needs { std.sys.Fs } fails { AssetError } {
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail AssetError { message: "invalid UTF-8 in feedback packet '$path'" }
+        std.sys.IoError { .. } => fail AssetError { message: "failed to read feedback packet '$path'" }
+    }
+    std.json.decode<FeedbackPacket>(txt) catch {
+        std.json.Bad { .. } => fail AssetError { message: "invalid JSON in feedback packet '$path'" }
+    }
 }
 
 priv fn fmt_f32(v: f32, decimals: u8) -> str {
@@ -155,7 +195,7 @@ pub fn build_agent_prompt(
     out
 }
 
-/// Assemble a `FeedbackPacket` ready for JSON serialization.
+/// Assemble a `FeedbackPacket` ready for JSON serialization and deterministic view replay.
 pub fn make_feedback_packet(
     review_id: u64,
     asset: str,
@@ -171,15 +211,22 @@ pub fn make_feedback_packet(
     category: DefectCategory,
     note: str,
     snapshot_rel: str,
+    replay: ReplayState = ReplayState {},
 ) -> FeedbackPacket {
     let prompt = build_agent_prompt(asset, sha256, mode, frame, cam, pin, category, note, snapshot_rel)
     let fmt_name = match format { .Glb => "glb", .Obj => "obj", .Sim => "bbox3d" }
+    let yaw_deg = round3(cam.azimuth * RAD_TO_DEG)
+    let pitch_deg = round3(cam.elevation * RAD_TO_DEG)
+    let dist_m = round3(cam.distance)
     let cam_pkt = CameraPosePacket {
         eye: json_vec3(cam.eye())
         target: json_vec3(cam.target)
-        azimuth_deg: round3(cam.azimuth * RAD_TO_DEG)
-        elevation_deg: round3(cam.elevation * RAD_TO_DEG)
-        distance: round3(cam.distance)
+        yaw: yaw_deg
+        pitch: pitch_deg
+        dist: dist_m
+        azimuth_deg: yaw_deg
+        elevation_deg: pitch_deg
+        distance: dist_m
         fov_deg: round3(cam.fov_deg)
     }
     let pin_pkt: Option<PinPacket> = if pin.active {
@@ -203,7 +250,12 @@ pub fn make_feedback_packet(
         frame
         time_s: round3(time_s)
         sim_active
+        sim_seed: replay.sim_seed
         mode: mode.slug()
+        theme: replay.theme.slug()
+        lighting: replay.lighting.slug()
+        exposure: round3(replay.exposure)
+        hdri_bg: replay.hdri_bg
         category: category.label()
         part_id: part_opt
         note: clean_note

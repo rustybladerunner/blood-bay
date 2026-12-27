@@ -100,6 +100,8 @@ pub struct UiState {
     pub feedback_count: u64 = 0
     pub last_feedback_json: str = ""
     pub last_feedback_snap: str = ""
+    pub last_diff_summary: str = ""
+    pub last_diff_png: str = ""
     pub clipboard_ok: bool = false
     pub pending_send: bool = false
     pub pending_reload: bool = false
@@ -576,7 +578,7 @@ priv fn draw_inspector_rail(s: UiState, mut v: ui.View<Msg>) {
                         v.text("r_hdr", clip_s, r_title_st)
                     }
                     v.text("r_json", ".blood-bay/feedback.json", r_sub_st)
-                    v.text("r_png", s.last_feedback_snap, mono_st)
+                    v.text("r_png", if !s.last_diff_summary.is_empty() { s.last_diff_summary } else { s.last_feedback_snap }, mono_st)
                 } else {
                     v.row("r_top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                         studio_icon(mut v, "clip_ic", .Terminal, 12.5, p.muted)
