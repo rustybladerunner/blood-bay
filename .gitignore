@@ -1,0 +1,11 @@
+.blood/
+target/
+out/
+dist/
+*.exe
+*.pdb
+*.obj
+*.lib
+*.tmp
+.env
+.known-identifiers
